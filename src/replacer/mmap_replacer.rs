@@ -129,20 +129,30 @@ impl MappingChange {
         let stage = process.map(self.length, prot, self.flags, fd, self.offset)?;
         self.state = MappingState::Staged(stage);
         if self.flags == libc::MAP_PRIVATE {
+            const CHUNK_PAGES: usize = 4096;
             let pagemap = File::open(format!("/proc/{}/pagemap", process.pid))?;
-            let mut bytes = vec![0u8; page as usize];
-            for offset in (0..self.length).step_by(page as usize) {
-                process.read_memory(self.address + offset, &mut bytes)?;
-                let mut entry = [0u8; 8];
-                pagemap.read_exact_at(&mut entry, (self.address + offset) / page * 8)?;
-                let bits = u64::from_ne_bytes(entry);
-                ensure!(
-                    bits & (1 << 63) != 0 && bits & (1 << 62) == 0,
-                    "private page is not resident or is swapped"
-                );
-                if bits & (1 << 61) == 0 {
+            let total_pages = (self.length / page) as usize;
+            let mut entries = vec![0u8; total_pages.min(CHUNK_PAGES) * 8];
+            let mut bytes = Vec::new();
+            let mut page_index = 0usize;
+            while page_index < total_pages {
+                let chunk = (total_pages - page_index).min(CHUNK_PAGES);
+                let buf = &mut entries[..chunk * 8];
+                let pagemap_offset = (self.address / page + page_index as u64) * 8;
+                pagemap.read_exact_at(buf, pagemap_offset)?;
+                for (i, &raw) in buf.as_chunks::<8>().0.iter().enumerate() {
+                    let bits = u64::from_ne_bytes(raw);
+                    if !page_needs_private_copy(bits) {
+                        continue;
+                    }
+                    if bytes.is_empty() {
+                        bytes.resize(page as usize, 0);
+                    }
+                    let offset = (page_index + i) as u64 * page;
+                    process.read_memory(self.address + offset, &mut bytes)?;
                     process.write_mem(stage + offset, &bytes)?;
                 }
+                page_index += chunk;
             }
         }
         process.protect(stage, self.length, self.prot)?;
@@ -243,6 +253,13 @@ impl MappingChange {
     }
 }
 
+fn page_needs_private_copy(pagemap_entry: u64) -> bool {
+    let present = pagemap_entry & (1 << 63) != 0;
+    let swapped = pagemap_entry & (1 << 62) != 0;
+    let file_page = pagemap_entry & (1 << 61) != 0;
+    (present && !file_page) || swapped
+}
+
 fn get_prot_and_flags_from_perms(perms: MMPermissions) -> (u64, u64) {
     let mut prot = ProtFlags::empty();
     if perms.contains(MMPermissions::READ) {
@@ -304,5 +321,18 @@ mod tests {
                 (prot.bits() as u64, flags.bits() as u64)
             );
         }
+    }
+
+    #[test]
+    fn private_page_copy_only_copies_cow_or_swapped_pages() {
+        const PRESENT: u64 = 1 << 63;
+        const SWAPPED: u64 = 1 << 62;
+        const FILE_PAGE: u64 = 1 << 61;
+
+        assert!(!page_needs_private_copy(0));
+        assert!(!page_needs_private_copy(PRESENT | FILE_PAGE));
+        assert!(page_needs_private_copy(PRESENT));
+        assert!(page_needs_private_copy(SWAPPED));
+        assert!(page_needs_private_copy(SWAPPED | FILE_PAGE));
     }
 }

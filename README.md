@@ -116,7 +116,7 @@ The [latency example](config-examples/latency-example.json) and [data corruption
 
 Send `SIGINT` with Ctrl+C, or send `SIGTERM`, to start recovery. toda interrupts pending delays and attempts to restore process references, unmount FUSE, and move the backing mount to its original location. `--mount-only` also skips process replacement during recovery. `SIGKILL` bypasses this recovery path.
 
-If setup or recovery fails, toda retains the mount and stopped-process state needed to finish safely. Send `SIGINT` or `SIGTERM` to roll back failed setup or retry incomplete recovery. Resolve the reported underlying error before retrying. Targets are released only after their references and the mount are ready. This does not provide recovery after toda itself is forcibly terminated.
+If setup or recovery fails, toda immediately attempts to roll back unfinished reference changes and release target processes (and retries transient recovery failures up to 3 times on a single signal). If rollback or mount recovery still cannot complete, toda retains the mount and stopped-process state needed to finish safely on a subsequent `SIGINT` or `SIGTERM` after the reported underlying error is resolved. Targets are released only after their references and the mount are ready. This does not provide recovery after toda itself is forcibly terminated.
 
 After successful recovery, toda attempts to remove the empty backing directory. A directory that is already absent needs no cleanup. Other cleanup failures produce a warning without failing mount recovery or deleting remaining contents.
 

@@ -46,6 +46,10 @@ fn regset<T>(pid: i32, op: libc::c_uint, kind: usize, value: &mut T) -> Result<(
     Ok(())
 }
 
+fn current_tid() -> i32 {
+    unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+}
+
 fn gone(pid: i32) -> bool {
     match Process::new(pid).and_then(|p| p.stat()) {
         Ok(stat) => matches!(stat.state, 'Z' | 'X' | 'x'),
@@ -54,20 +58,31 @@ fn gone(pid: i32) -> bool {
     }
 }
 
-fn wait_stop(pid: i32) -> Result<i32> {
+#[derive(Debug)]
+enum WaitEvent {
+    Stopped(i32),
+    Exited(i32),
+}
+
+fn wait_event(pid: i32) -> Result<WaitEvent> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let mut status = 0;
         let result = unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
         if result == pid {
-            ensure!(
-                libc::WIFSTOPPED(status),
-                "thread {pid} exited while traced (status {status:#x})"
-            );
-            return Ok(status);
+            if libc::WIFSTOPPED(status) {
+                return Ok(WaitEvent::Stopped(status));
+            }
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                return Ok(WaitEvent::Exited(status));
+            }
+            bail!("unexpected waitpid status {status:#x} for thread {pid}");
         }
         if result < 0 {
             let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ECHILD) && gone(pid) {
+                return Ok(WaitEvent::Exited(0));
+            }
             if error.kind() != std::io::ErrorKind::Interrupted {
                 return Err(error.into());
             }
@@ -80,10 +95,47 @@ fn wait_stop(pid: i32) -> Result<i32> {
     }
 }
 
+fn wait_stop(pid: i32) -> Result<i32> {
+    match wait_event(pid)? {
+        WaitEvent::Stopped(status) => Ok(status),
+        WaitEvent::Exited(status) => {
+            bail!("thread {pid} exited while traced (status {status:#x})")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopKind {
+    Running,
+    EventStop,
+    SignalDelivery,
+    GroupStop,
+    CloneEvent,
+    OtherEvent,
+}
+
+fn classify_stop(status: i32) -> (StopKind, i32) {
+    let event = status >> 16;
+    let sig = libc::WSTOPSIG(status);
+    match event {
+        0 => (StopKind::SignalDelivery, sig),
+        libc::PTRACE_EVENT_STOP => {
+            if sig == libc::SIGTRAP {
+                (StopKind::EventStop, 0)
+            } else {
+                (StopKind::GroupStop, 0)
+            }
+        }
+        libc::PTRACE_EVENT_CLONE => (StopKind::CloneEvent, 0),
+        _ => (StopKind::OtherEvent, 0),
+    }
+}
+
 #[derive(Debug)]
 struct Thread {
     stopped: bool,
     signal: i32,
+    stop: StopKind,
 }
 
 #[derive(Debug)]
@@ -197,7 +249,7 @@ impl TracedProcess {
                         continue;
                     }
                     // A clone can be owned before its parent's clone event is consumed.
-                    let owned = Process::new(tid)?.status()?.tracerpid == std::process::id() as i32;
+                    let owned = Process::new(tid)?.status()?.tracerpid == current_tid();
                     if !owned {
                         return Err(error);
                     }
@@ -207,6 +259,7 @@ impl TracedProcess {
                     Thread {
                         stopped: false,
                         signal: 0,
+                        stop: StopKind::Running,
                     },
                 );
                 if let Err(error) = request(libc::PTRACE_INTERRUPT, tid, 0, 0) {
@@ -231,10 +284,26 @@ impl TracedProcess {
                     self.threads.remove(&tid);
                     continue;
                 }
-                let status = wait_stop(tid)?;
-                self.threads.get_mut(&tid).unwrap().stopped = true;
-                let event = status >> 16;
-                if event == libc::PTRACE_EVENT_CLONE {
+                let status = match wait_event(tid)? {
+                    WaitEvent::Stopped(status) => status,
+                    WaitEvent::Exited(_) => {
+                        self.threads.remove(&tid);
+                        ensure!(
+                            tid != self.pid,
+                            "process leader {} exited while attaching",
+                            self.pid
+                        );
+                        continue;
+                    }
+                };
+                let (stop, signal) = classify_stop(status);
+                {
+                    let thread = self.threads.get_mut(&tid).unwrap();
+                    thread.stopped = true;
+                    thread.stop = stop;
+                    thread.signal = signal;
+                }
+                if stop == StopKind::CloneEvent {
                     let mut child = 0u64;
                     request(
                         libc::PTRACE_GETEVENTMSG,
@@ -245,21 +314,14 @@ impl TracedProcess {
                     self.threads.entry(child as i32).or_insert(Thread {
                         stopped: false,
                         signal: 0,
+                        stop: StopKind::Running,
                     });
                 }
                 ensure!(
-                    event == 0
-                        || event == libc::PTRACE_EVENT_STOP
-                        || event == libc::PTRACE_EVENT_CLONE,
-                    "unsupported ptrace event {event} for {tid}"
+                    stop != StopKind::OtherEvent,
+                    "unsupported ptrace event {} for {tid}",
+                    status >> 16
                 );
-                let thread = self.threads.get_mut(&tid).unwrap();
-                thread.stopped = true;
-                thread.signal = if event == 0 || libc::WSTOPSIG(status) != libc::SIGTRAP {
-                    libc::WSTOPSIG(status)
-                } else {
-                    0
-                };
             }
             if self.reconcile().is_ok() {
                 ensure!(
@@ -281,9 +343,7 @@ impl TracedProcess {
             let owned = self.threads.get(&task.tid).is_some_and(|t| t.stopped);
             let status = Process::new(task.tid)?.status()?;
             ensure!(
-                owned
-                    && status.tracerpid == std::process::id() as i32
-                    && status.state.starts_with('t'),
+                owned && status.tracerpid == current_tid() && status.state.starts_with('t'),
                 "live thread {} is not owned and stopped",
                 task.tid
             );
@@ -308,8 +368,19 @@ impl TracedProcess {
             "only native 64-bit ELF targets are supported"
         );
         ensure!(
-            self.threads.values().all(|t| t.signal == 0),
-            "pending signal or group stop is unsupported during replacement"
+            self.threads.values().all(|t| t.stop != StopKind::GroupStop),
+            "group stop is unsupported during replacement"
+        );
+        let leader = self
+            .threads
+            .get(&self.pid)
+            .ok_or_else(|| anyhow!("process leader {} is not traced", self.pid))?;
+        ensure!(
+            leader.stop == StopKind::EventStop && leader.signal == 0,
+            "runner thread {} stopped in {:?} (signal {}); cannot inject syscalls",
+            self.pid,
+            leader.stop,
+            leader.signal
         );
         let initial = arch::get(self.pid)?;
         let pc = arch::pc(&initial);
@@ -533,23 +604,52 @@ impl TracedProcess {
             }
         }
         self.releasing = true;
-        let tids: Vec<_> = self.threads.keys().copied().collect();
-        for tid in tids {
+        while let Some(&tid) = self.threads.keys().next() {
             if gone(tid) {
                 self.threads.remove(&tid);
                 continue;
             }
             if !self.threads[&tid].stopped {
                 let _ = request(libc::PTRACE_INTERRUPT, tid, 0, 0);
-                let status = wait_stop(tid)?;
-                ensure!(
-                    status >> 16 == libc::PTRACE_EVENT_STOP,
-                    "unexpected stop while releasing thread {tid}"
-                );
-                self.threads.get_mut(&tid).unwrap().stopped = true;
+                match wait_event(tid)? {
+                    WaitEvent::Exited(_) => {
+                        self.threads.remove(&tid);
+                        continue;
+                    }
+                    WaitEvent::Stopped(status) => {
+                        let (stop, signal) = classify_stop(status);
+                        {
+                            let thread = self.threads.get_mut(&tid).unwrap();
+                            thread.stopped = true;
+                            thread.stop = stop;
+                            thread.signal = signal;
+                        }
+                        if stop == StopKind::CloneEvent {
+                            let mut child = 0u64;
+                            if request(
+                                libc::PTRACE_GETEVENTMSG,
+                                tid,
+                                0,
+                                &mut child as *mut _ as usize,
+                            )
+                            .is_ok()
+                            {
+                                self.threads.entry(child as i32).or_insert(Thread {
+                                    stopped: false,
+                                    signal: 0,
+                                    stop: StopKind::Running,
+                                });
+                            }
+                        }
+                    }
+                }
             }
-            let thread = &self.threads[&tid];
-            request(libc::PTRACE_DETACH, tid, 0, thread.signal as usize)?;
+            let signal = self.threads[&tid].signal;
+            if let Err(error) = request(libc::PTRACE_DETACH, tid, 0, signal as usize) {
+                if !gone(tid) {
+                    return Err(error);
+                }
+            }
             self.threads.remove(&tid);
         }
         Ok(())
@@ -696,5 +796,38 @@ impl TracedProcess {
             libc::SYS_mremap,
             [address, length, length, flags as u64, destination, 0],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stop_status(sig: i32, event: i32) -> i32 {
+        (event << 16) | (sig << 8) | 0x7f
+    }
+
+    #[test]
+    fn classify_stop_distinguishes_events_signals_and_group_stops() {
+        assert_eq!(
+            classify_stop(stop_status(libc::SIGTRAP, libc::PTRACE_EVENT_STOP)),
+            (StopKind::EventStop, 0)
+        );
+        assert_eq!(
+            classify_stop(stop_status(libc::SIGSTOP, libc::PTRACE_EVENT_STOP)),
+            (StopKind::GroupStop, 0)
+        );
+        assert_eq!(
+            classify_stop(stop_status(libc::SIGURG, 0)),
+            (StopKind::SignalDelivery, libc::SIGURG)
+        );
+        assert_eq!(
+            classify_stop(stop_status(libc::SIGTRAP, libc::PTRACE_EVENT_CLONE)),
+            (StopKind::CloneEvent, 0)
+        );
+        assert_eq!(
+            classify_stop(stop_status(libc::SIGTRAP, libc::PTRACE_EVENT_EXEC)),
+            (StopKind::OtherEvent, 0)
+        );
     }
 }
