@@ -16,18 +16,20 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::PathBuf;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 
 use nix::sys::stat;
 use nix::{fcntl, unistd};
 use toda::hookfs;
 use toda::injector::MultiInjector;
+use toda::jsonrpc::{Rpc, RpcImpl};
 
 // These tests are port from go-fuse test
 
 static INIT: Once = Once::new();
 
 struct TestSession {
+    hookfs: Arc<hookfs::HookFs>,
     session: Option<fuser::BackgroundSession>,
     waiting: PathBuf,
 }
@@ -79,7 +81,7 @@ fn init(name: &str) -> (PathBuf, TestSession) {
         MultiInjector::build(Vec::new()).unwrap(),
     ));
 
-    let fs = hookfs::AsyncFileSystem::from(hookfs);
+    let fs = hookfs::AsyncFileSystem::from(hookfs.clone());
 
     let mut config = fuser::Config::default();
     config.acl = fuser::SessionACL::All;
@@ -101,6 +103,7 @@ fn init(name: &str) -> (PathBuf, TestSession) {
     (
         test_path,
         TestSession {
+            hookfs,
             session: Some(session),
             waiting,
         },
@@ -218,6 +221,39 @@ fn mkdir_rmdir() {
     assert!(is_dir);
 
     std::fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn fsyncdir_fault() {
+    let (test_path, session) = init("fsyncdir_fault");
+    let target_path = test_path.join("target");
+    let control_path = test_path.join("control");
+    std::fs::create_dir(&target_path).unwrap();
+    std::fs::create_dir(&control_path).unwrap();
+    let target = File::open(&target_path).unwrap();
+    let control = File::open(&control_path).unwrap();
+
+    session.hookfs.enable_injection();
+    target.sync_all().unwrap();
+
+    let rpc = RpcImpl::new(Mutex::new(Ok(())), Some(session.hookfs.clone()));
+    let rules = serde_json::from_value(serde_json::json!([{
+        "type": "fault",
+        "path": target_path,
+        "methods": ["fsyncdir"],
+        "percent": 100,
+        "faults": [{"errno": libc::EIO, "weight": 1}]
+    }]))
+    .unwrap();
+    assert_eq!(rpc.update(rules).unwrap(), "ok");
+    assert_eq!(
+        target.sync_all().unwrap_err().raw_os_error(),
+        Some(libc::EIO)
+    );
+    control.sync_all().unwrap();
+
+    assert_eq!(rpc.update(Vec::new()).unwrap(), "ok");
+    target.sync_all().unwrap();
 }
 
 #[test]
