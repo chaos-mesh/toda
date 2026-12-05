@@ -14,6 +14,13 @@ use procfs::process::{MMPermissions, Process};
 compile_error!("toda process replacement requires Linux aarch64 or x86_64");
 mod arch;
 
+// Linux UAPI `struct ptrace_syscall_info` layout (x86_64 and aarch64).
+const SYSCALL_INFO_SIZE: usize = 88;
+const SYSCALL_INFO_OP_ENTRY: u8 = 1;
+const SYSCALL_INFO_OP_EXIT: u8 = 2;
+const SYSCALL_INFO_ENTRY_LEN: libc::c_long = 80;
+const SYSCALL_INFO_EXIT_LEN: libc::c_long = 33;
+
 fn request(op: libc::c_uint, pid: i32, addr: usize, data: usize) -> Result<libc::c_long> {
     unsafe {
         *libc::__errno_location() = 0;
@@ -401,7 +408,8 @@ impl TracedProcess {
         self.read_memory(pc, &mut instruction)?;
         let at_syscall = instruction == arch::SYSCALL;
         let restarting = arch::restart_at_previous_instruction(&initial);
-        let mut syscall_info = [0u8; 88];
+        // Probe kernel support for PTRACE_GET_SYSCALL_INFO (Linux >= 5.3) before mutating state.
+        let mut syscall_info = [0u8; SYSCALL_INFO_SIZE];
         request(
             libc::PTRACE_GET_SYSCALL_INFO,
             self.pid,
@@ -426,7 +434,7 @@ impl TracedProcess {
                 pc + arch::SYSCALL.len() as u64
             };
             self.advance()?;
-            let number = self.syscall_stop(1, expected)?;
+            let number = self.syscall_stop(SYSCALL_INFO_OP_ENTRY, expected)?;
             let registers = arch::get(self.pid)?;
             self.runner.as_mut().unwrap().resume = Resume::Entry {
                 registers: Box::new(registers),
@@ -434,7 +442,7 @@ impl TracedProcess {
             };
             arch::substitute(self.pid, registers, libc::SYS_getpid as u64)?;
             self.advance()?;
-            self.syscall_stop(2, expected)?;
+            self.syscall_stop(SYSCALL_INFO_OP_EXIT, expected)?;
             ensure!(
                 arch::result(&arch::get(self.pid)?) == i64::from(self.pid),
                 "bootstrap getpid returned wrong process"
@@ -492,15 +500,20 @@ impl TracedProcess {
     }
 
     fn inspect_syscall_stop(&self, op: u8, pc: u64) -> Result<u64> {
-        let mut bytes = [0u8; 88];
+        let mut bytes = [0u8; SYSCALL_INFO_SIZE];
         let len = request(
             libc::PTRACE_GET_SYSCALL_INFO,
             self.pid,
             bytes.len(),
             bytes.as_mut_ptr() as usize,
         )?;
+        let min_len = if op == SYSCALL_INFO_OP_ENTRY {
+            SYSCALL_INFO_ENTRY_LEN
+        } else {
+            SYSCALL_INFO_EXIT_LEN
+        };
         ensure!(
-            len >= if op == 1 { 80 } else { 33 } && bytes[0] == op,
+            len >= min_len && bytes[0] == op,
             "expected syscall stop {op}, got {} (length {len})",
             bytes[0]
         );
@@ -534,11 +547,12 @@ impl TracedProcess {
         arch::syscall_number(self.pid, -1)?;
         self.advance()?;
         ensure!(
-            self.syscall_stop(1, site + arch::SYSCALL.len() as u64)? == number as u64,
+            self.syscall_stop(SYSCALL_INFO_OP_ENTRY, site + arch::SYSCALL.len() as u64)?
+                == number as u64,
             "unexpected remote syscall number"
         );
         self.advance()?;
-        self.syscall_stop(2, site + arch::SYSCALL.len() as u64)?;
+        self.syscall_stop(SYSCALL_INFO_OP_EXIT, site + arch::SYSCALL.len() as u64)?;
         self.runner.as_mut().unwrap().ready = true;
         let result = arch::result(&arch::get(self.pid)?);
         if (-4095..0).contains(&result) {
@@ -589,7 +603,7 @@ impl TracedProcess {
                         self.runner.as_mut().unwrap().ready = false;
                         self.advance()?;
                         ensure!(
-                            self.syscall_stop(1, pc)? == number,
+                            self.syscall_stop(SYSCALL_INFO_OP_ENTRY, pc)? == number,
                             "restored syscall number differs"
                         );
                     }
