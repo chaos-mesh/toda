@@ -13,7 +13,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends fuse3 && rm -rf
 WORKDIR /toda-build
 COPY . .
 
-ENV RUSTFLAGS="-C relro-level=full"
 RUN --mount=type=cache,target=/toda-build/target \
     --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --locked --release && cp target/release/toda /toda

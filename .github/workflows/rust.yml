@@ -17,13 +17,13 @@ jobs:
       - name: Install FUSE
         run: sudo apt-get update && sudo apt-get install -y fuse3
       - name: Build
-        run: cargo build --locked --verbose
+        run: cargo build --locked
       - name: Allow access by other FUSE users
         run: echo user_allow_other | sudo tee -a /etc/fuse.conf
       - name: Mount FUSE request counters
         run: mountpoint -q /sys/fs/fuse/connections || sudo mount -t fusectl fusectl /sys/fs/fuse/connections
       - name: Run tests
-        run: cargo test --locked --verbose -- --test-threads=1
+        run: cargo test --locked -- --test-threads=1
       - name: Test mount recovery
         timeout-minutes: 2
         run: >-

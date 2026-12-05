@@ -33,13 +33,13 @@ Start with the row that matches the requested change. Read callers and related t
 | Traced execution | `src/ptrace/mod.rs` | Thread attachment, register and memory access, injected syscalls, and detach guards. |
 | Shared helpers | `src/utils.rs`, `src/stop.rs` | Backing path construction and thread coordination. |
 | Verification | `tests/jsonrpc_test.rs`, `tests/posix_test.rs`, `tests/mount_injector_test.rs` | RPC handlers, FUSE filesystem behavior, and mount lifecycle integration tests. |
-| Build and release | `Cargo.toml`, `Cargo.lock`, `rust-toolchain`, `.cargo/config.toml`, `Dockerfile`, `Makefile`, `.github/workflows/` | Dependencies, toolchain, linker flags, image builds, CI, and release packaging. |
+| Build and release | `Cargo.toml`, `Cargo.lock`, `rust-toolchain`, `Dockerfile`, `Makefile`, `.github/workflows/` | Dependencies, toolchain, image builds, CI, and release packaging. |
 | Manual examples | `config-examples/`, `example/` | RPC configuration examples and a Go filesystem workload. |
 
 ## Follow these editing rules
 
 - Keep `1.99.1` and the committed `Cargo.lock` unless the task includes a toolchain or dependency change. The project uses stable Rust. Do not introduce nightly feature gates to work around a dependency mismatch.
-- Preserve `-C relro-level=full` in `.cargo/config.toml` and the Docker build. It resolves shared-library symbols before mount changes.
+- The pinned Rust toolchain enables full RELRO by default on Linux x86-64. This resolves shared-library symbols at startup, before toda changes mounts.
 - Follow the stable rustfmt settings in `rustfmt.toml`. Avoid unrelated formatting churn.
 - Declare shared top-level modules in `src/lib.rs`. Import them from `toda` in `src/main.rs` as needed; do not compile a second private module tree in the binary.
 - Keep FUSE behavior in `hookfs`, rule behavior in `injector`, process-reference replacement in `replacer`, and low-level traced execution in `ptrace`.
@@ -68,7 +68,7 @@ Before running POSIX tests, prepare a disposable environment. These tests recurs
 | Rust static analysis | `cargo clippy --locked --all-features --all-targets -- -D warnings` | Matches CI and rejects warnings. Needs the Clippy component. |
 | Rust formatting | `cargo fmt --all -- --check` | Checks `rustfmt.toml` rules. Needs the pinned toolchain's rustfmt component. |
 | RPC handling | `cargo test --locked --test jsonrpc_test` | Tests handlers without mounting FUSE. Still compiles the Linux-specific library. |
-| Filesystem behavior | `cargo test --locked --verbose -- --test-threads=1` | Runs the full suite, including real FUSE mounts. Requires the POSIX test setup above. |
+| Filesystem behavior | `cargo test --locked -- --test-threads=1` | Runs the full suite, including real FUSE mounts. Requires the POSIX test setup above. |
 | Mount recovery | `cargo test --locked --test mount_injector_test -- --ignored --test-threads=1` | Tests mount rollback and empty or nonempty backing-directory cleanup in private mount namespaces. Requires Linux, `CAP_SYS_ADMIN`, `/dev/fuse`, `unshare`, and the FUSE setup above. |
 | Injector behavior | Test the affected hook through a real configured injection. | The existing RPC and POSIX tests do not demonstrate that configured faults take effect. |
 | CLI, mount, or process replacement | Run an injection and recovery cycle in the target PID and mount namespaces. | Check baseline I/O, the configured fault, rule updates or clearing, and restored I/O after SIGINT or SIGTERM. Exercise existing descriptors, working directories, or mappings affected by the change. |
