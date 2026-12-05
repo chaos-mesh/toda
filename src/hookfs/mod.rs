@@ -975,10 +975,9 @@ impl AsyncFileSystemImpl for HookFs {
 
     #[instrument(skip(self))]
     async fn fsyncdir(&self, ino: u64, _fh: u64, _datasync: bool) -> Result<()> {
-        // TODO: inject
+        let path = self.inode_map.read().await.get_path(ino)?.to_owned();
+        inject!(self, FSYNCDIR, &path);
 
-        let inode_map = self.inode_map.read().await;
-        let path = inode_map.get_path(ino)?.to_owned();
         spawn_blocking(move || -> Result<_> {
             std::fs::File::open(path)?.sync_all()?;
 
