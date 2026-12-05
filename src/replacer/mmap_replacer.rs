@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -8,12 +9,10 @@ use procfs::process::{MMPermissions, MemoryMap};
 
 use crate::ptrace::TracedProcess;
 
-const DONTUNMAP: i32 = 4;
-
 #[derive(Debug)]
 enum MappingState {
     Planned,
-    Staged(u64),
+    Staged { stage: u64, backup: Option<u64> },
     OriginalMoved { stage: u64, backup: u64 },
     Installed { backup: u64 },
     Restored,
@@ -31,8 +30,50 @@ pub(super) struct MappingChange {
     shared_writable: bool,
     state: MappingState,
     file: Option<u64>,
-    probe: Option<u64>,
-    probe_backup: Option<u64>,
+    backup_slot: Option<u64>,
+}
+
+pub(super) fn parse_smaps_vm_flags(smaps: &str) -> HashMap<(u64, u64), String> {
+    let mut result = HashMap::new();
+    let mut current_range = None;
+    for line in smaps.lines() {
+        if let Some(range) = parse_smaps_header_range(line) {
+            current_range = Some(range);
+        } else if let Some(flags) = line.strip_prefix("VmFlags:") {
+            if let Some(range) = current_range {
+                result.insert(range, flags.trim().to_string());
+            }
+        }
+    }
+    result
+}
+
+fn parse_smaps_header_range(line: &str) -> Option<(u64, u64)> {
+    let range = line.split_whitespace().next()?;
+    let (start, end) = range.split_once('-')?;
+    let start = u64::from_str_radix(start, 16).ok()?;
+    let end = u64::from_str_radix(end, 16).ok()?;
+    Some((start, end))
+}
+
+fn is_supported_vm_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "rd" | "wr"
+            | "ex"
+            | "sh"
+            | "mr"
+            | "mw"
+            | "me"
+            | "ms"
+            | "ac"
+            | "sd"
+            | "rr"
+            | "sr"
+            | "hg"
+            | "nh"
+            | "bt"
+    )
 }
 
 impl MappingChange {
@@ -48,12 +89,16 @@ impl MappingChange {
             shared_writable: false,
             state: MappingState::Planned,
             file: None,
-            probe: None,
-            probe_backup: None,
+            backup_slot: None,
         }
     }
 
-    pub fn validate(&mut self, pid: i32, page: u64) -> Result<()> {
+    pub fn validate(
+        &mut self,
+        pid: i32,
+        page: u64,
+        smaps_flags: &HashMap<(u64, u64), String>,
+    ) -> Result<()> {
         ensure!(
             self.address.is_multiple_of(page)
                 && self.length.is_multiple_of(page)
@@ -65,21 +110,11 @@ impl MappingChange {
             "non-readable file mapping at {:#x} is unsupported",
             self.address
         );
-        let smaps = std::fs::read_to_string(format!("/proc/{pid}/smaps"))?;
-        let prefix = format!("{:08x}-{:08x} ", self.address, self.address + self.length);
-        let section = smaps
-            .split(&prefix)
-            .nth(1)
-            .context("mapping disappeared from smaps")?;
-        let flags = section
-            .lines()
-            .find_map(|line| line.strip_prefix("VmFlags:"))
-            .context("missing mapping flags")?;
+        let flags = smaps_flags
+            .get(&(self.address, self.address + self.length))
+            .context("mapping disappeared from smaps or missing VmFlags")?;
         ensure!(
-            flags.split_whitespace().all(|flag| matches!(
-                flag,
-                "rd" | "wr" | "ex" | "sh" | "mr" | "mw" | "me" | "ms" | "ac" | "sd"
-            )),
+            flags.split_whitespace().all(is_supported_vm_flag),
             "unsupported mapping flags at {:#x}: {flags}",
             self.address
         );
@@ -100,34 +135,25 @@ impl MappingChange {
         };
         let fd = process.open(&self.path, flags | libc::O_CLOEXEC)?;
         self.file = Some(fd);
-        let probe = process.map(page, libc::PROT_READ, self.flags, fd, self.offset)?;
-        self.probe = Some(probe);
-        let backup = process.remap(probe, page, libc::MREMAP_MAYMOVE | DONTUNMAP, 0)?;
-        self.probe_backup = Some(backup);
-        ensure!(
-            backup != probe,
-            "DONTUNMAP did not retain a separate mapping"
-        );
-        let restored = process.remap(
-            backup,
-            page,
-            libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
-            probe,
+        let backup = process.map(
+            self.length,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            u64::MAX,
+            0,
         )?;
-        ensure!(
-            restored == probe,
-            "mapping capability probe restored the wrong address"
-        );
-        self.probe_backup = None;
-        process.unmap(probe, page)?;
-        self.probe = None;
+        self.backup_slot = Some(backup);
         let prot = if self.flags == libc::MAP_PRIVATE {
             libc::PROT_READ | libc::PROT_WRITE
         } else {
             self.prot
         };
         let stage = process.map(self.length, prot, self.flags, fd, self.offset)?;
-        self.state = MappingState::Staged(stage);
+        self.backup_slot = None;
+        self.state = MappingState::Staged {
+            stage,
+            backup: Some(backup),
+        };
         if self.flags == libc::MAP_PRIVATE {
             const CHUNK_PAGES: usize = 4096;
             let pagemap = File::open(format!("/proc/{}/pagemap", process.pid))?;
@@ -160,18 +186,19 @@ impl MappingChange {
     }
 
     pub fn install(&mut self, process: &mut TracedProcess) -> Result<()> {
-        if let MappingState::Staged(stage) = self.state {
-            let backup = process.remap(
+        if let MappingState::Staged { stage, backup } = self.state {
+            let backup = backup.context("backup mapping slot is unavailable")?;
+            let moved = process.remap(
                 self.address,
                 self.length,
-                libc::MREMAP_MAYMOVE | DONTUNMAP,
-                0,
+                libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+                backup,
             )?;
-            self.state = MappingState::OriginalMoved { stage, backup };
             ensure!(
-                backup != self.address && backup != stage,
-                "original mapping was not retained separately"
+                moved == backup && moved != self.address && moved != stage,
+                "original mapping was not retained at backup slot"
             );
+            self.state = MappingState::OriginalMoved { stage, backup };
         }
         if let MappingState::OriginalMoved { stage, backup } = self.state {
             let address = process.remap(
@@ -202,7 +229,10 @@ impl MappingChange {
                     address == self.address,
                     "rollback returned the wrong address"
                 );
-                self.state = MappingState::Staged(stage);
+                self.state = MappingState::Staged {
+                    stage,
+                    backup: None,
+                };
             }
             MappingState::Installed { backup } => {
                 let address = process.remap(
@@ -222,13 +252,20 @@ impl MappingChange {
         Ok(())
     }
 
-    pub fn cleanup(&mut self, process: &mut TracedProcess, page: u64) -> Result<()> {
+    pub fn cleanup(&mut self, process: &mut TracedProcess) -> Result<()> {
         match self.state {
             MappingState::Installed { backup } => {
                 process.unmap(backup, self.length)?;
                 self.state = MappingState::Committed;
             }
-            MappingState::Staged(stage) => {
+            MappingState::Staged { stage, backup } => {
+                if let Some(backup) = backup {
+                    process.unmap(backup, self.length)?;
+                    self.state = MappingState::Staged {
+                        stage,
+                        backup: None,
+                    };
+                }
                 process.unmap(stage, self.length)?;
                 self.state = MappingState::Restored;
             }
@@ -237,13 +274,9 @@ impl MappingChange {
             }
             _ => {}
         }
-        if let Some(backup) = self.probe_backup {
-            process.unmap(backup, page)?;
-            self.probe_backup = None;
-        }
-        if let Some(probe) = self.probe {
-            process.unmap(probe, page)?;
-            self.probe = None;
+        if let Some(slot) = self.backup_slot {
+            process.unmap(slot, self.length)?;
+            self.backup_slot = None;
         }
         if let Some(fd) = self.file {
             process.close(fd)?;
@@ -334,5 +367,30 @@ mod tests {
         assert!(page_needs_private_copy(PRESENT));
         assert!(page_needs_private_copy(SWAPPED));
         assert!(page_needs_private_copy(SWAPPED | FILE_PAGE));
+    }
+
+    #[test]
+    fn parse_smaps_anchors_headers_and_isolates_vmas() {
+        let sample = "\
+7f0000001000-7f0000002000 r--p 00000000 08:01 123 /tmp/7f0000002000-7f0000003000 fake
+Size:                  4 kB
+7f0000002000-7f0000003000 rw-s 00000000 08:01 124 /tmp/data.bin
+Size:                  4 kB
+VmFlags: rd wr sh mr mw me ms rr sr nh bt
+";
+        let flags = parse_smaps_vm_flags(sample);
+        assert!(!flags.contains_key(&(0x7f00_0000_1000, 0x7f00_0000_2000)));
+        assert_eq!(
+            flags
+                .get(&(0x7f00_0000_2000, 0x7f00_0000_3000))
+                .map(String::as_str),
+            Some("rd wr sh mr mw me ms rr sr nh bt")
+        );
+        assert!(flags[&(0x7f00_0000_2000, 0x7f00_0000_3000)]
+            .split_whitespace()
+            .all(is_supported_vm_flag));
+        assert!(!is_supported_vm_flag("lo"));
+        assert!(!is_supported_vm_flag("ht"));
+        assert!(!is_supported_vm_flag("um"));
     }
 }

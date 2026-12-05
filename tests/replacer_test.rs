@@ -79,7 +79,7 @@ fn spawn_helper(
         .context("spawn replacer test helper")
 }
 
-fn run_private_mapping_helper(dir_a: &Path) -> Result<()> {
+fn run_private_mapping_helper(dir_a: &Path, expected_clean_byte: u8) -> Result<()> {
     let page = page_size();
     let file = OpenOptions::new()
         .read(true)
@@ -99,6 +99,10 @@ fn run_private_mapping_helper(dir_a: &Path) -> Result<()> {
         )
     };
     ensure!(addr != libc::MAP_FAILED, "mmap failed");
+    ensure!(
+        unsafe { libc::madvise(addr, map_len, libc::MADV_RANDOM) } == 0,
+        "madvise(MADV_RANDOM) failed"
+    );
     drop(file);
 
     // Dirty page 0 (COW), leave page 1 untouched (clean), and never touch pages 2..4 (past EOF).
@@ -124,8 +128,9 @@ fn run_private_mapping_helper(dir_a: &Path) -> Result<()> {
 
     let page1_first = unsafe { *addr.cast::<u8>().add(page) };
     ensure!(
-        page1_first == b'B',
-        "untouched clean page 1 should read from replacement file ('B'), got {:?}",
+        page1_first == expected_clean_byte,
+        "untouched clean page 1 should read {:?}, got {:?}",
+        expected_clean_byte as char,
         page1_first as char
     );
 
@@ -253,7 +258,7 @@ fn run_sigurg_worker_helper(dir_a: &Path, dir_b: &Path) -> Result<()> {
 fn map_private_preserves_cow_and_skips_clean_and_past_eof_pages() -> Result<()> {
     if std::env::var(HELPER_MODE_ENV).as_deref() == Ok("private_map") {
         let dir_a = PathBuf::from(std::env::var_os(HELPER_DIR_A_ENV).unwrap());
-        return run_private_mapping_helper(&dir_a);
+        return run_private_mapping_helper(&dir_a, b'B');
     }
 
     let page = page_size();
@@ -360,6 +365,57 @@ fn replacement_succeeds_while_worker_thread_receives_sigurg() -> Result<()> {
 
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(b"CHECK\n")?;
+    stdin.flush()?;
+
+    read_marker_line(&mut reader, "__TODA_OK__")?;
+    let status = child.wait()?;
+    ensure!(status.success(), "helper failed with {status}");
+    Ok(())
+}
+
+#[test]
+fn mapping_rollback_restores_original_mapping() -> Result<()> {
+    if std::env::var(HELPER_MODE_ENV).as_deref() == Ok("private_rollback") {
+        let dir_a = PathBuf::from(std::env::var_os(HELPER_DIR_A_ENV).unwrap());
+        return run_private_mapping_helper(&dir_a, b'A');
+    }
+
+    let page = page_size();
+    let root = TempDir(unique_test_root("private-rollback"));
+    let dir_a = root.0.join("a");
+    let dir_b = root.0.join("b");
+    fs::create_dir_all(&dir_a)?;
+    fs::create_dir_all(&dir_b)?;
+    fs::write(dir_a.join("private.bin"), vec![b'A'; page * 2])?;
+    fs::write(dir_b.join("private.bin"), vec![b'B'; page * 2])?;
+
+    let mut child = spawn_helper(
+        "mapping_rollback_restores_original_mapping",
+        "private_rollback",
+        &dir_a,
+        &dir_b,
+    )?;
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let _addr_hex = read_marker_line(&mut reader, "__TODA_READY__ ")?;
+
+    let mut replacer = UnionReplacer::default();
+    let result = (|| -> Result<()> {
+        replacer.prepare(&dir_a, &dir_b)?;
+        replacer.run()?;
+        replacer.rollback()?;
+        replacer.release()?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = replacer.rollback();
+        let _ = replacer.release();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "CHECK")?;
     stdin.flush()?;
 
     read_marker_line(&mut reader, "__TODA_OK__")?;

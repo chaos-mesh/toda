@@ -55,7 +55,7 @@ Start with the row that matches the requested change. Read callers and related t
 - For configuration validation changes, account for current permissive behavior. Unknown method names are discarded, invalid glob patterns become unrestricted path filters, and `percent` is not range-checked. Changing these behaviors affects existing configurations.
 - For RPC changes, check both `result` and JSON-RPC error behavior. `get_status` records initial setup rather than continuous mount health. Some failures are strings in `result`; malformed parameters produce JSON-RPC errors.
 - For architecture changes, inspect both register and syscall backends in `ptrace` and the shared transactions in `replacer`. Check syscall restart, instruction alignment, page size, signal state, rollback, and thread release on both architectures. `--mount-only` skips replacement at runtime but does not make the crate portable to other operating systems or architectures.
-- Mapping replacement requires runtime-probed support for `MREMAP_DONTUNMAP` on regular file mappings. Preserve the original mappings until the replacement batch can commit. Reject unsupported mapping types before changing originals. Do not infer kernel or page-size coverage from a successful build.
+- Mapping replacement reserves a `PROT_NONE | MAP_NORESERVE` backup slot and moves originals with `MREMAP_MAYMOVE | MREMAP_FIXED`. Preserve the original mappings until the replacement batch can commit. Reject unsupported mapping types before changing originals. Do not infer kernel or page-size coverage from a successful build.
 
 ## Select and run verification
 

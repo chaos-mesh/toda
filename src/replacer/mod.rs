@@ -53,6 +53,14 @@ fn candidate(process: &Process, path: &Path) -> bool {
         })
 }
 
+fn process_exited(pid: i32) -> bool {
+    match Process::new(pid).and_then(|p| p.stat()) {
+        Ok(stat) => matches!(stat.state, 'Z' | 'X' | 'x'),
+        Err(procfs::ProcError::NotFound(_)) => true,
+        Err(_) => false,
+    }
+}
+
 fn page_size() -> u64 {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
@@ -73,17 +81,30 @@ impl UnionReplacer {
             if !candidate(&process, detect) {
                 continue;
             }
+            let mut traced = TracedProcess::new(process.pid);
+            if let Err(error) = traced.acquire() {
+                if process_exited(process.pid) {
+                    let _ = traced.release();
+                    continue;
+                }
+                self.processes.push(ProcessReplacement {
+                    process: traced,
+                    fds: Vec::new(),
+                    cwd: None,
+                    mappings: Vec::new(),
+                    prepared: false,
+                });
+                return Err(error)
+                    .with_context(|| format!("stop candidate process {}", process.pid));
+            }
             self.processes.push(ProcessReplacement {
-                process: TracedProcess::new(process.pid),
+                process: traced,
                 fds: Vec::new(),
                 cwd: None,
                 mappings: Vec::new(),
                 prepared: false,
             });
             let plan = self.processes.last_mut().unwrap();
-            plan.process
-                .acquire()
-                .with_context(|| format!("stop candidate process {}", process.pid))?;
             for entry in process.fd()? {
                 let entry = entry?;
                 if let FDTarget::Path(path) = entry.target {
@@ -101,6 +122,7 @@ impl UnionReplacer {
             if let Ok(relative) = cwd.strip_prefix(detect) {
                 plan.cwd = Some(CwdChange::new(replacement.join(relative)));
             }
+            let mut smaps_flags = None;
             for map in process.maps()? {
                 if let MMapPath::Path(path) = &map.pathname {
                     if let Ok(relative) = path.strip_prefix(detect) {
@@ -117,8 +139,18 @@ impl UnionReplacer {
                             .is_file(),
                             "only regular file mappings are supported"
                         );
+                        let vm_flags = match &smaps_flags {
+                            Some(flags) => flags,
+                            None => {
+                                let raw = std::fs::read_to_string(format!(
+                                    "/proc/{}/smaps",
+                                    process.pid
+                                ))?;
+                                smaps_flags.insert(mmap_replacer::parse_smaps_vm_flags(&raw))
+                            }
+                        };
                         let mut change = MappingChange::new(map, target);
-                        change.validate(process.pid, page_size())?;
+                        change.validate(process.pid, page_size(), vm_flags)?;
                         plan.mappings.push(change);
                     }
                 }
@@ -176,7 +208,7 @@ impl UnionReplacer {
         for plan in &mut self.processes {
             if plan.prepared && !plan.process.is_released() && !plan.process.is_gone() {
                 for map in &mut plan.mappings {
-                    map.cleanup(&mut plan.process, page_size())?;
+                    map.cleanup(&mut plan.process)?;
                 }
                 if let Some(cwd) = &mut plan.cwd {
                     cwd.cleanup(&mut plan.process)?;

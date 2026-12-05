@@ -15,7 +15,7 @@ toda moves the target mount to a sibling path and mounts a FUSE filesystem at th
 
 Use an existing mount point as the target. An ordinary directory that is not a mount point cannot be moved with `MS_MOVE`. The target mount's propagation settings must permit the move.
 
-Replacing existing memory mappings requires kernel support for `mremap` with `MREMAP_DONTUNMAP` on regular file mappings. toda probes this capability at runtime and refuses unsupported mappings before replacing them. `--mount-only` skips process replacement and does not require this capability.
+Replacing existing memory mappings reserves a `PROT_NONE` backup slot and moves original mappings with `mremap` (`MREMAP_MAYMOVE | MREMAP_FIXED`) so originals remain intact until commit. Process replacement requires Linux 5.3 or newer (`PTRACE_GET_SYSCALL_INFO`). `--mount-only` skips process replacement and does not require this capability.
 
 Process replacement reopens regular-file and directory descriptors, including `O_PATH` descriptors. Other descriptor types, such as open FIFOs and devices, are rejected unless opened with `O_PATH`. Deleted file paths cannot be reopened. File mappings must be readable, page-aligned regular-file mappings with ordinary protection and sharing flags. Special, locked, huge-page, userfault, and other unrepresented mapping attributes are rejected. Private page contents, current protections, and shared mappings' writable capability are preserved for supported mappings. Reopened descriptors retain their offset, status flags, and `FD_CLOEXEC`; shared open-file-description relationships are not preserved.
 
