@@ -975,6 +975,7 @@ impl AsyncFileSystemImpl for HookFs {
 
     #[instrument(skip(self))]
     async fn fsyncdir(&self, ino: u64, _fh: u64, _datasync: bool) -> Result<()> {
+        trace!("fsyncdir");
         let path = self.inode_map.read().await.get_path(ino)?.to_owned();
         inject!(self, FSYNCDIR, &path);
 
