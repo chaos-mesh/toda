@@ -26,7 +26,9 @@ jobs:
         run: cargo test --locked --verbose -- --test-threads=1
       - name: Test mount recovery
         timeout-minutes: 2
-        run: sudo -E "$(command -v cargo)" test --locked --test mount_injector_test -- --ignored --test-threads=1
+        run: >-
+          cargo --config 'target."cfg(target_os = \"linux\")".runner = "sudo --"'
+          test --locked --test mount_injector_test -- --ignored --test-threads=1
   static_checks:
     runs-on: ubuntu-latest
     steps:
