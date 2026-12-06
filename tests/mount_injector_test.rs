@@ -334,7 +334,30 @@ fn verify_submount_inode_isolation(root: &Path) -> Result<()> {
     assert_eq!(sub2_first[0].0, std::ffi::OsString::from("f2"));
     assert_ne!(sub1_first[0].1, sub2_first[0].1);
 
-    // Check direct tmpfs submounts (backing root st_ino == 1).
+    // Check direct tmpfs submounts (backing root st_ino == 1) and nested directory . / .. d_ino.
+    let nested = direct_sub1.join("nested");
+    fs::create_dir(&nested)?;
+    let direct_sub1_ino = fs::metadata(&direct_sub1)?.ino();
+    let nested_ino = fs::metadata(&nested)?.ino();
+    let mut nested_dir = nix::dir::Dir::open(
+        &nested,
+        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY,
+        nix::sys::stat::Mode::empty(),
+    )?;
+    let mut dot_ino = None;
+    let mut dotdot_ino = None;
+    for entry in nested_dir.iter() {
+        let entry = entry?;
+        match entry.file_name().to_bytes() {
+            b"." => dot_ino = Some(entry.ino()),
+            b".." => dotdot_ino = Some(entry.ino()),
+            _ => {}
+        }
+    }
+    drop(nested_dir);
+    assert_eq!(dot_ino, Some(nested_ino));
+    assert_eq!(dotdot_ino, Some(direct_sub1_ino));
+
     let d1_file = fs::File::open(direct_sub1.join("d1.txt"))?;
     let mut buf = [0u8; 16];
     let n = d1_file.read_at(&mut buf, 0)?;

@@ -25,7 +25,8 @@ use nix::errno::Errno;
 use nix::fcntl::{open, readlink, renameat, AtFlags, OFlag, AT_FDCWD};
 use nix::sys::{stat, statfs};
 use nix::unistd::{
-    close, fchownat, fsync, linkat, mkdir, symlinkat, truncate, unlink, AccessFlags, Gid, Uid,
+    close, fchown, fchownat, fsync, linkat, mkdir, symlinkat, truncate, unlink, AccessFlags, Gid,
+    Uid,
 };
 pub use reply::Reply;
 use reply::*;
@@ -226,11 +227,13 @@ struct EntryRegistration {
     path: PathBuf,
     identity: BackingIdentity,
     exclusive_create: bool,
+    already_unlinked: bool,
 }
 
 struct EntryMeta {
     backing_dev: u64,
     backing_ino: u64,
+    raw_nlink: u64,
     identity: BackingIdentity,
 }
 
@@ -254,7 +257,8 @@ struct InodeMap {
     backing_to_fuse: HashMap<BackingKey, u64>,
     virtual_nodeids: HashMap<BackingKey, u64>,
     fallback_generations: HashMap<BackingKey, FallbackGenerationState>,
-    fallback_generation_order: VecDeque<BackingKey>,
+    fallback_retired_order: VecDeque<BackingKey>,
+    fallback_live_order: VecDeque<BackingKey>,
     primary_dev: Option<u64>,
     root_backing: Option<BackingKey>,
 }
@@ -285,14 +289,11 @@ impl InodeMap {
             backing_to_fuse: HashMap::new(),
             virtual_nodeids: HashMap::new(),
             fallback_generations: HashMap::new(),
-            fallback_generation_order: VecDeque::new(),
+            fallback_retired_order: VecDeque::new(),
+            fallback_live_order: VecDeque::new(),
             primary_dev,
             root_backing,
         }
-    }
-
-    fn primary_dev(&self) -> Option<u64> {
-        self.primary_dev
     }
 
     fn probe_virtual_ino(&self, key: BackingKey) -> u64 {
@@ -328,19 +329,84 @@ impl InodeMap {
         }
     }
 
+    fn compact_fallback_order(&mut self, retired: bool) {
+        let queue = if retired {
+            &mut self.fallback_retired_order
+        } else {
+            &mut self.fallback_live_order
+        };
+        if queue.len() <= MAX_RETIRED_FALLBACK_GENERATIONS * 2 {
+            return;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.fallback_generations.len());
+        let mut compacted = VecDeque::with_capacity(self.fallback_generations.len());
+        for key in queue.drain(..) {
+            if self
+                .fallback_generations
+                .get(&key)
+                .is_some_and(|entry| entry.retired == retired)
+                && seen.insert(key)
+            {
+                compacted.push_back(key);
+            }
+        }
+        *queue = compacted;
+    }
+
     fn record_fallback_state(&mut self, key: BackingKey, state: FallbackGenerationState) {
         if let Some(existing) = self.fallback_generations.get_mut(&key) {
+            let changed_kind = existing.retired != state.retired;
             *existing = state;
+            if changed_kind {
+                if state.retired {
+                    self.fallback_retired_order.push_back(key);
+                    self.compact_fallback_order(true);
+                } else {
+                    self.fallback_live_order.push_back(key);
+                    self.compact_fallback_order(false);
+                }
+            }
             return;
         }
         while self.fallback_generations.len() >= MAX_RETIRED_FALLBACK_GENERATIONS {
-            let Some(oldest) = self.fallback_generation_order.pop_front() else {
+            let mut evicted = false;
+            while let Some(oldest) = self.fallback_retired_order.pop_front() {
+                if self
+                    .fallback_generations
+                    .get(&oldest)
+                    .is_some_and(|entry| entry.retired)
+                {
+                    self.fallback_generations.remove(&oldest);
+                    evicted = true;
+                    break;
+                }
+            }
+            if evicted {
+                continue;
+            }
+            while let Some(oldest) = self.fallback_live_order.pop_front() {
+                if self
+                    .fallback_generations
+                    .get(&oldest)
+                    .is_some_and(|entry| !entry.retired)
+                {
+                    self.fallback_generations.remove(&oldest);
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
                 break;
-            };
-            self.fallback_generations.remove(&oldest);
+            }
         }
         self.fallback_generations.insert(key, state);
-        self.fallback_generation_order.push_back(key);
+        if state.retired {
+            self.fallback_retired_order.push_back(key);
+            self.compact_fallback_order(true);
+        } else {
+            self.fallback_live_order.push_back(key);
+            self.compact_fallback_order(false);
+        }
     }
 
     fn derive_generation(
@@ -422,10 +488,22 @@ impl InodeMap {
         None
     }
 
-    fn resolve_submount_readdir_ino(&self, backing_dev: u64, backing_ino: u64) -> u64 {
+    fn resolve_readdir_ino(&self, backing_dev: u64, backing_ino: u64) -> u64 {
         let key = (backing_dev, backing_ino);
+        if self.root_backing == Some(key) {
+            return backing_ino;
+        }
         if let Some(&existing) = self.backing_to_fuse.get(&key) {
             return existing;
+        }
+        if self.primary_dev == Some(backing_dev) && backing_ino != FUSE_ROOT_ID {
+            let slot_usable = self
+                .nodes
+                .get(&backing_ino)
+                .is_none_or(|n| (n.backing_dev, n.backing_ino) == key);
+            if slot_usable {
+                return backing_ino;
+            }
         }
         if let Some(&vid) = self.virtual_nodeids.get(&key) {
             let slot_usable = self
@@ -596,6 +674,11 @@ impl InodeMap {
                     entry.exclusive_create,
                     None,
                 );
+                let paths = if entry.already_unlinked {
+                    Vec::new()
+                } else {
+                    vec![entry.path]
+                };
                 self.nodes.insert(
                     fuse_ino,
                     Node {
@@ -605,8 +688,8 @@ impl InodeMap {
                         backing_ino: entry.backing_ino,
                         kind: entry.kind,
                         identity: entry.identity,
-                        unlinked: false,
-                        paths: vec![entry.path],
+                        unlinked: entry.already_unlinked,
+                        paths,
                     },
                 );
                 if entry.overridden_ino.is_none() {
@@ -634,16 +717,22 @@ impl InodeMap {
             node.backing_ino = entry.backing_ino;
             node.kind = entry.kind;
             node.identity = entry.identity;
-            node.unlinked = false;
-            node.paths = vec![entry.path];
+            node.unlinked = entry.already_unlinked;
+            node.paths = if entry.already_unlinked {
+                Vec::new()
+            } else {
+                vec![entry.path]
+            };
             if entry.overridden_ino.is_none() {
                 self.backing_to_fuse.insert(backing_key, fuse_ino);
             }
             (fuse_ino, new_gen)
         } else {
             let node = self.nodes.get_mut(&fuse_ino).expect("checked entry exists");
-            node.insert(entry.path);
-            node.unlinked = false;
+            if !entry.already_unlinked {
+                node.insert(entry.path);
+                node.unlinked = false;
+            }
             node.ref_count += 1;
             if matches!(node.identity, BackingIdentity::None)
                 && !matches!(entry.identity, BackingIdentity::None)
@@ -715,35 +804,43 @@ impl InodeMap {
         kind: FileType,
         identity: BackingIdentity,
         track_backing: bool,
+        same_file_noop: bool,
     ) {
+        let old_path = old_path.as_ref();
+        let new_path = new_path.as_ref();
         let key = (backing_dev, backing_ino);
         if let Some(node) = self.nodes.get_mut(&inode) {
-            node.remove(old_path.as_ref());
-            node.insert(new_path.as_ref().to_owned());
+            if !same_file_noop {
+                node.remove(old_path);
+            }
+            node.insert(new_path.to_owned());
             node.unlinked = false;
             if matches!(node.identity, BackingIdentity::None)
                 && !matches!(identity, BackingIdentity::None)
             {
                 node.identity = identity;
             }
-        } else {
-            let generation = self.derive_generation(&identity, key, false, None);
-            self.nodes.insert(
-                inode,
-                Node {
-                    ref_count: 0,
-                    generation,
-                    backing_dev,
-                    backing_ino,
-                    kind,
-                    identity,
-                    unlinked: false,
-                    paths: vec![new_path.as_ref().to_owned()],
-                },
-            );
+            if track_backing {
+                self.backing_to_fuse.insert(key, inode);
+            }
         }
-        if track_backing {
-            self.backing_to_fuse.insert(key, inode);
+        if kind == FileType::Directory && !same_file_noop {
+            for (&node_ino, node) in self.nodes.iter_mut() {
+                if node_ino == inode {
+                    continue;
+                }
+                let mut updated = Vec::with_capacity(node.paths.len());
+                for path in std::mem::take(&mut node.paths) {
+                    let next = match path.strip_prefix(old_path) {
+                        Ok(rel) if !rel.as_os_str().is_empty() => new_path.join(rel),
+                        _ => path,
+                    };
+                    if !updated.contains(&next) {
+                        updated.push(next);
+                    }
+                }
+                node.paths = updated;
+            }
         }
     }
 }
@@ -766,14 +863,21 @@ impl<T> FhMap<T> {
 pub struct Dir {
     dir: dir::Dir,
     backing_dev: u64,
+    parent_backing: Option<BackingKey>,
     original_path: PathBuf,
 }
 
 impl Dir {
-    fn new<P: AsRef<Path>>(dir: dir::Dir, backing_dev: u64, path: P) -> Dir {
+    fn new<P: AsRef<Path>>(
+        dir: dir::Dir,
+        backing_dev: u64,
+        parent_backing: Option<BackingKey>,
+        path: P,
+    ) -> Dir {
         Dir {
             dir,
             backing_dev,
+            parent_backing,
             original_path: path.as_ref().to_owned(),
         }
     }
@@ -882,11 +986,11 @@ impl HookFs {
         Ok(attr)
     }
 
-    async fn stat_live_target(&self, ino: u64, target: OpenTarget) -> Result<(FileAttr, PathBuf)> {
+    async fn lstat_live_target(target: OpenTarget) -> Result<(stat::FileStat, PathBuf)> {
         let paths = target.paths;
         let backing_dev = target.backing_dev;
         let backing_ino = target.backing_ino;
-        let (raw_stat, path) = spawn_blocking(move || -> Result<(stat::FileStat, PathBuf)> {
+        spawn_blocking(move || -> Result<(stat::FileStat, PathBuf)> {
             let check_identity = paths.len() > 1 && backing_ino != 0;
             let mut last_err = None;
             for candidate in paths.into_iter().rev() {
@@ -907,17 +1011,7 @@ impl HookFs {
             }
             Err(last_err.unwrap_or(Error::Sys(Errno::ENOENT)))
         })
-        .await??;
-
-        let mut stat = convert_libc_stat_to_fuse_stat(raw_stat)?;
-        if ino != FUSE_ROOT_ID {
-            stat.ino = INodeNo(ino);
-        }
-        trace!("before inject attr {:?}", &stat);
-        inject_attr!(self, stat, &path);
-        trace!("after inject attr {:?}", &stat);
-
-        Ok((stat, path))
+        .await?
     }
 
     async fn resolve_live_path(&self, ino: u64) -> Result<PathBuf> {
@@ -956,6 +1050,7 @@ impl HookFs {
         let meta = EntryMeta {
             backing_dev: raw_entry.stat.st_dev,
             backing_ino: raw_entry.stat.st_ino,
+            raw_nlink: raw_entry.stat.st_nlink,
             identity: raw_entry.identity,
         };
         let mut attr = convert_libc_stat_to_fuse_stat(raw_entry.stat)?;
@@ -981,6 +1076,7 @@ impl HookFs {
         let meta = EntryMeta {
             backing_dev: raw_entry.stat.st_dev,
             backing_ino: raw_entry.stat.st_ino,
+            raw_nlink: raw_entry.stat.st_nlink,
             identity: raw_entry.identity,
         };
         let mut attr = convert_libc_stat_to_fuse_stat(raw_entry.stat)?;
@@ -1012,6 +1108,7 @@ impl AsyncFileSystemImpl for HookFs {
         trace!("lookup");
         inject_with_parent_and_name!(self, LOOKUP, parent, &name);
 
+        let _path_guard = self.path_op_lock.read().await;
         let path = {
             let inode_map = self.inode_map.read().await;
             let parent_path = inode_map.get_path(parent)?;
@@ -1034,7 +1131,9 @@ impl AsyncFileSystemImpl for HookFs {
                     path: path.clone(),
                     identity: meta.identity,
                     exclusive_create: false,
+                    already_unlinked: false,
                 });
+        drop(_path_guard);
         stat.ino = INodeNo(fuse_ino);
         trace!(
             "insert ({}, {}) into inode_map, generation: {}",
@@ -1110,8 +1209,15 @@ impl AsyncFileSystemImpl for HookFs {
             let _path_guard = self.path_op_lock.read().await;
             let target = self.inode_map.read().await.get_open_target(ino)?;
             trace!("getting attr from inode {}", ino);
-            let (stat, path) = self.stat_live_target(ino, target).await?;
+            let (raw_stat, path) = Self::lstat_live_target(target).await?;
             drop(_path_guard);
+            let mut stat = convert_libc_stat_to_fuse_stat(raw_stat)?;
+            if ino != FUSE_ROOT_ID {
+                stat.ino = INodeNo(ino);
+            }
+            trace!("before inject attr {:?}", &stat);
+            inject_attr!(self, stat, &path);
+            trace!("after inject attr {:?}", &stat);
             (stat, path)
         };
 
@@ -1213,6 +1319,12 @@ impl AsyncFileSystemImpl for HookFs {
             parent_path.join(&name)
         };
         inject!(self, MKNOD, path.as_path());
+        let _path_guard = self.path_op_lock.read().await;
+        let path = {
+            let inode_map = self.inode_map.read().await;
+            let parent_path = inode_map.get_path(parent)?;
+            parent_path.join(&name)
+        };
         let cpath = CString::new(path.as_os_str().as_bytes())?;
 
         trace!("mknod for {:?}", cpath);
@@ -1234,7 +1346,9 @@ impl AsyncFileSystemImpl for HookFs {
                     path: path.clone(),
                     identity: meta.identity,
                     exclusive_create: true,
+                    already_unlinked: false,
                 });
+        drop(_path_guard);
         stat.ino = INodeNo(fuse_ino);
         let mut reply = Entry::new(stat, generation);
         inject_reply!(self, LOOKUP, path.as_path(), reply, Entry);
@@ -1255,6 +1369,7 @@ impl AsyncFileSystemImpl for HookFs {
         trace!("mkdir");
         inject_with_parent_and_name!(self, MKDIR, parent, &name);
 
+        let _path_guard = self.path_op_lock.read().await;
         let path = {
             let inode_map = self.inode_map.read().await;
             let parent_path = inode_map.get_path(parent)?;
@@ -1281,7 +1396,9 @@ impl AsyncFileSystemImpl for HookFs {
                     path: path.clone(),
                     identity: meta.identity,
                     exclusive_create: true,
+                    already_unlinked: false,
                 });
+        drop(_path_guard);
         stat.ino = INodeNo(fuse_ino);
         let mut reply = Entry::new(stat, generation);
         inject_reply!(self, LOOKUP, path.as_path(), reply, Entry);
@@ -1318,7 +1435,7 @@ impl AsyncFileSystemImpl for HookFs {
         {
             trace!("remove {:x} from inode_map", target_ino);
             inode_map.mark_path_removed(target_ino, &path, last_link);
-        } else if last_link {
+        } else if last_link && self.prober.may_use_fallback(raw_stat.st_dev) {
             inode_map.retire_fallback_generation(raw_stat.st_dev, raw_stat.st_ino, None);
         }
 
@@ -1353,7 +1470,7 @@ impl AsyncFileSystemImpl for HookFs {
         {
             trace!("remove {:x} from inode_map", target_ino);
             inode_map.mark_path_removed(target_ino, &path, true);
-        } else {
+        } else if self.prober.may_use_fallback(raw_stat.st_dev) {
             inode_map.retire_fallback_generation(raw_stat.st_dev, raw_stat.st_ino, None);
         }
 
@@ -1372,6 +1489,7 @@ impl AsyncFileSystemImpl for HookFs {
         trace!("symlink");
         inject_with_parent_and_name!(self, SYMLINK, parent, &name);
 
+        let _path_guard = self.path_op_lock.read().await;
         let path = {
             let inode_map = self.inode_map.read().await;
             let parent_path = inode_map.get_path(parent)?;
@@ -1400,7 +1518,9 @@ impl AsyncFileSystemImpl for HookFs {
                     path: path.clone(),
                     identity: meta.identity,
                     exclusive_create: true,
+                    already_unlinked: false,
                 });
+        drop(_path_guard);
         stat.ino = INodeNo(fuse_ino);
         let mut reply = Entry::new(stat, generation);
         inject_reply!(self, LOOKUP, path.as_path(), reply, Entry);
@@ -1467,6 +1587,9 @@ impl AsyncFileSystemImpl for HookFs {
                     overridden_ino,
                 )
             });
+        let same_file_noop = replaced.as_ref().is_some_and(|(rep_dev, rep_ino, _, _)| {
+            (*rep_dev, *rep_ino) == (meta.backing_dev, meta.backing_ino)
+        });
         if let Some((rep_dev, rep_ino, rep_override, last_link)) = replaced {
             if let Some(replaced_fuse_ino) =
                 inode_map.resolve_existing_fuse_ino(rep_dev, rep_ino, rep_override)
@@ -1474,7 +1597,7 @@ impl AsyncFileSystemImpl for HookFs {
                 if replaced_fuse_ino != moved_ino {
                     inode_map.mark_path_removed(replaced_fuse_ino, &new_path, last_link);
                 }
-            } else if last_link && (rep_dev, rep_ino) != (meta.backing_dev, meta.backing_ino) {
+            } else if last_link && !same_file_noop && self.prober.may_use_fallback(rep_dev) {
                 inode_map.retire_fallback_generation(rep_dev, rep_ino, None);
             }
         }
@@ -1496,6 +1619,7 @@ impl AsyncFileSystemImpl for HookFs {
             stat.kind,
             meta.identity,
             overridden_ino.is_none(),
+            same_file_noop,
         );
 
         Ok(())
@@ -1553,7 +1677,6 @@ impl AsyncFileSystemImpl for HookFs {
             Err(last_err.unwrap_or(Error::Sys(Errno::ENOENT)))
         })
         .await??;
-        drop(_path_guard);
 
         let (mut stat, meta) = self.inspect_entry_path(&new_path).await?;
         let overridden_ino = (stat.ino.0 != meta.backing_ino).then_some(stat.ino.0);
@@ -1569,7 +1692,9 @@ impl AsyncFileSystemImpl for HookFs {
                     path: new_path.clone(),
                     identity: meta.identity,
                     exclusive_create: false,
+                    already_unlinked: false,
                 });
+        drop(_path_guard);
         stat.ino = INodeNo(fuse_ino);
         let mut reply = Entry::new(stat, generation);
         inject_reply!(self, LOOKUP, new_path.as_path(), reply, Entry);
@@ -1773,20 +1898,27 @@ impl AsyncFileSystemImpl for HookFs {
         let filtered_flags = OFlag::from_bits_truncate(filtered_flags);
 
         let path_clone = path.clone();
-        let (dir, backing_dev) = spawn_blocking(move || -> Result<_> {
+        let (dir, backing_dev, parent_backing) = spawn_blocking(move || -> Result<_> {
             trace!("opening directory {}", path_clone.display());
             let dir = dir::Dir::open(&path_clone, filtered_flags, stat::Mode::S_IRWXU)?;
             let backing_dev = stat::fstat(&dir)?.st_dev;
-            Ok((dir, backing_dev))
+            let parent_backing = if ino == FUSE_ROOT_ID {
+                None
+            } else {
+                stat::fstatat(&dir, "..", AtFlags::AT_SYMLINK_NOFOLLOW)
+                    .ok()
+                    .map(|st| (st.st_dev, st.st_ino))
+            };
+            Ok((dir, backing_dev, parent_backing))
         })
         .await??;
         drop(_path_guard);
         trace!("directory {} opened", path.display());
-        let fh = self
-            .opened_dirs
-            .write()
-            .await
-            .insert(Dir::new(dir, backing_dev, &path)) as u64;
+        let fh =
+            self.opened_dirs
+                .write()
+                .await
+                .insert(Dir::new(dir, backing_dev, parent_backing, &path)) as u64;
         trace!("return with fh: {}, flags: {}", fh, flags);
 
         let mut reply = Open::new(fh, FopenFlags::empty());
@@ -1797,7 +1929,7 @@ impl AsyncFileSystemImpl for HookFs {
     #[instrument(skip(self))]
     async fn readdir(
         &self,
-        _ino: u64,
+        ino: u64,
         fh: u64,
         offset: i64,
         reply: &mut ReplyDirectory,
@@ -1806,10 +1938,11 @@ impl AsyncFileSystemImpl for HookFs {
         inject_with_dir_fh!(self, READDIR, fh);
 
         let offset = offset as usize;
-        let (dir_backing_dev, entries) = {
+        let (dir_backing_dev, dir_parent_backing, entries) = {
             let mut opened_dirs = self.opened_dirs.write().await;
             let dir = opened_dirs.get_mut(fh as usize)?;
             let backing_dev = dir.backing_dev;
+            let parent_backing = dir.parent_backing;
             // TODO: optimize the implementation
             let all_entries: Vec<_> = dir.iter().collect();
             if offset >= all_entries.len() {
@@ -1823,19 +1956,30 @@ impl AsyncFileSystemImpl for HookFs {
                 let file_type = convert_filetype(entry.file_type().ok_or(Error::UnknownFileType)?);
                 entries.push((entry.ino(), (index + 1) as u64, file_type, name));
             }
-            (backing_dev, entries)
+            (backing_dev, parent_backing, entries)
         };
 
         let resolved_inos: Vec<u64> = {
             let inode_map = self.inode_map.read().await;
-            let is_submount = inode_map.primary_dev() != Some(dir_backing_dev);
             entries
                 .iter()
                 .map(|(entry_ino, _, _, name)| {
-                    if is_submount && name != OsStr::new("..") {
-                        inode_map.resolve_submount_readdir_ino(dir_backing_dev, *entry_ino)
+                    if name == OsStr::new(".") {
+                        if ino == FUSE_ROOT_ID {
+                            *entry_ino
+                        } else {
+                            ino
+                        }
+                    } else if name == OsStr::new("..") {
+                        if ino == FUSE_ROOT_ID {
+                            *entry_ino
+                        } else if let Some((parent_dev, parent_ino)) = dir_parent_backing {
+                            inode_map.resolve_readdir_ino(parent_dev, parent_ino)
+                        } else {
+                            *entry_ino
+                        }
                     } else {
-                        *entry_ino
+                        inode_map.resolve_readdir_ino(dir_backing_dev, *entry_ino)
                     }
                 })
                 .collect()
@@ -1883,8 +2027,7 @@ impl AsyncFileSystemImpl for HookFs {
         trace!("statfs");
         inject_with_ino!(self, STATFS, ino);
 
-        let inode_map = self.inode_map.read().await;
-        let path = inode_map.get_path(ino)?.to_owned();
+        let path = self.inode_map.read().await.get_path(ino)?.to_owned();
 
         let origin_path = self.original_path.clone();
         let stat = spawn_blocking(move || statfs::statfs(&origin_path)).await??;
@@ -2041,20 +2184,33 @@ impl AsyncFileSystemImpl for HookFs {
         trace!("create");
         inject_with_parent_and_name!(self, CREATE, parent, &name);
 
+        let filtered_flags = flags & (!libc::O_APPEND);
+        let filtered_flags = OFlag::from_bits_truncate(filtered_flags);
+        let mode = stat::Mode::from_bits_truncate(mode);
+
+        let nonblocking_open = (flags & (libc::O_EXCL | libc::O_NONBLOCK)) != 0;
+        let mut path_guard = if nonblocking_open {
+            Some(self.path_op_lock.read().await)
+        } else {
+            None
+        };
         let path = {
             let inode_map = self.inode_map.read().await;
             let parent_path = inode_map.get_path(parent)?;
             parent_path.join(name)
         };
 
-        let filtered_flags = flags & (!libc::O_APPEND);
-        let filtered_flags = OFlag::from_bits_truncate(filtered_flags);
-        let mode = stat::Mode::from_bits_truncate(mode);
-
         trace!("create with flags: {:?}, mode: {:?}", filtered_flags, mode);
         let fd = async_open_owned(&path, filtered_flags, mode).await?;
+        if path_guard.is_none() {
+            path_guard = Some(self.path_op_lock.read().await);
+        }
         trace!("setting owner {}:{} for file", uid, gid);
-        async_lchown(&path, Some(uid), Some(gid)).await?;
+        let fd = spawn_blocking(move || -> Result<OwnedFd> {
+            fchown(&fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))?;
+            Ok(fd)
+        })
+        .await??;
 
         let (fd, mut stat, meta) = self.inspect_entry_fd(fd, &path).await?;
         let overridden_ino = (stat.ino.0 != meta.backing_ino).then_some(stat.ino.0);
@@ -2070,7 +2226,9 @@ impl AsyncFileSystemImpl for HookFs {
                     path: path.clone(),
                     identity: meta.identity,
                     exclusive_create: (flags & libc::O_EXCL) != 0,
+                    already_unlinked: meta.raw_nlink == 0,
                 });
+        drop(path_guard);
         stat.ino = INodeNo(fuse_ino);
         let fh = self.opened_files.write().await.insert(File::new(
             fd.into_raw_fd(),
@@ -3019,6 +3177,7 @@ mod tests {
             path: PathBuf::from(path),
             identity,
             exclusive_create,
+            already_unlinked: false,
         }
     }
 
@@ -3407,10 +3566,10 @@ mod tests {
 
         // Large submount directory (>65,536 files): readdir on all entries must match subsequent
         // LOOKUP/stat for both the first and last entries without evicting or growing virtual_nodeids.
-        let first_d_ino = map.resolve_submount_readdir_ino(20, 10_000);
+        let first_d_ino = map.resolve_readdir_ino(20, 10_000);
         let mut last_d_ino = first_d_ino;
         for ino in 10_001..80_000u64 {
-            last_d_ino = map.resolve_submount_readdir_ino(20, ino);
+            last_d_ino = map.resolve_readdir_ino(20, ino);
         }
         assert!(map.virtual_nodeids.is_empty());
         let (first_lookup_ino, _) = map.register_entry(make_entry(
@@ -3954,5 +4113,104 @@ mod tests {
             .await
             .unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_hard_link_noop_preserves_surviving_path() {
+        let (directory, fs) = getattr_test_fs("rename-hardlink-noop");
+        std::fs::write(directory.join("a"), b"payload").unwrap();
+        std::fs::hard_link(directory.join("a"), directory.join("b")).unwrap();
+
+        let a = fs.lookup(1, "a".into()).await.unwrap();
+        let b = fs.lookup(1, "b".into()).await.unwrap();
+        assert_eq!(a.stat.ino, b.stat.ino);
+        let ino = a.stat.ino.0;
+
+        // POSIX rename of two hard links to the same inode is a no-op; both links remain live.
+        fs.rename(1, "a".into(), 1, "b".into(), 0).await.unwrap();
+        fs.unlink(1, "b".into()).await.unwrap();
+
+        let attr = fs.getattr(ino, None).await.unwrap().attr;
+        assert_eq!(attr.ino.0, ino);
+        assert_eq!(attr.size, 7);
+        assert_eq!(attr.nlink, 1);
+
+        let opened = fs.open(ino, libc::O_RDONLY).await.unwrap();
+        let data = fs.read(ino, opened.fh, 0, 16, 0, None).await.unwrap();
+        assert_eq!(data.data, b"payload");
+        fs.release(ino, opened.fh, 0, None, false).await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_directory_updates_cached_descendant_paths() {
+        let (directory, fs) = getattr_test_fs("rename-dir-descendants");
+        std::fs::create_dir(directory.join("dir1")).unwrap();
+        std::fs::write(directory.join("dir1/child"), b"hello").unwrap();
+
+        let dir1 = fs.lookup(1, "dir1".into()).await.unwrap();
+        let child = fs.lookup(dir1.stat.ino.0, "child".into()).await.unwrap();
+
+        fs.rename(1, "dir1".into(), 1, "dir2".into(), 0)
+            .await
+            .unwrap();
+
+        let attr = fs.getattr(child.stat.ino.0, None).await.unwrap().attr;
+        assert_eq!(attr.size, 5);
+        let opened = fs.open(child.stat.ino.0, libc::O_RDONLY).await.unwrap();
+        let data = fs
+            .read(child.stat.ino.0, opened.fh, 0, 16, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(data.data, b"hello");
+        fs.release(child.stat.ino.0, opened.fh, 0, None, false)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn fallback_retired_eviction_preserves_live_reused_generation() {
+        let mut map = test_inode_map();
+
+        // Create -> unlink -> reuse -> FORGET on key (1, 30) produces a live reused generation.
+        let (_, g1) = map.register_entry(make_entry(
+            None,
+            1,
+            30,
+            FileType::RegularFile,
+            "/mnt/old",
+            BackingIdentity::None,
+            true,
+        ));
+        map.mark_path_removed(30, "/mnt/old", true);
+        map.decrease_ref(30, 1);
+        let (_, g2) = map.register_entry(make_entry(
+            None,
+            1,
+            30,
+            FileType::RegularFile,
+            "/mnt/reused",
+            BackingIdentity::None,
+            true,
+        ));
+        assert_ne!(g2, g1);
+        map.decrease_ref(30, 1);
+
+        // Retiring > MAX_RETIRED_FALLBACK_GENERATIONS unrelated dead inodes must evict retired
+        // entries first and preserve the live reused generation for (1, 30).
+        for dead_ino in 1_000..(1_000 + MAX_RETIRED_FALLBACK_GENERATIONS as u64 + 128) {
+            map.retire_fallback_generation(1, dead_ino, None);
+        }
+        let (_, g2_reloaded) = map.register_entry(make_entry(
+            None,
+            1,
+            30,
+            FileType::RegularFile,
+            "/mnt/reused",
+            BackingIdentity::None,
+            false,
+        ));
+        assert_eq!(g2_reloaded, g2);
     }
 }

@@ -94,6 +94,10 @@ impl IdentityProber {
             .insert(dev);
     }
 
+    pub(crate) fn may_use_fallback(&self, dev: u64) -> bool {
+        self.is_file_handle_unsupported(dev)
+    }
+
     pub(crate) fn inspect_path(&self, path: &Path) -> Result<RawEntry> {
         let cpath = CString::new(path.as_os_str().as_bytes())?;
         let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
