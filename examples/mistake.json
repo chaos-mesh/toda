@@ -1,0 +1,13 @@
+[
+  {
+    "type": "mistake",
+    "path": "/mnt/toda-example/io.txt",
+    "methods": ["READ"],
+    "mistake": {
+      "filling": "zero",
+      "maxOccurrences": 1,
+      "maxLength": 4
+    },
+    "percent": 100
+  }
+]

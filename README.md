@@ -53,10 +53,10 @@ The Docker-built binary requires glibc 2.34 or newer. To run on a system with an
 
 ## Run and configure injection
 
-In the target PID and mount namespaces, start toda against the target mount. This example uses `/var/run/test`, the mount path in the bundled example:
+In the target PID and mount namespaces, start toda against the target mount. The bundled workload uses `/mnt/toda-example`.
 
 ```sh
-sudo ./target/release/toda --path /var/run/test
+sudo ./target/release/toda --path /mnt/toda-example
 ```
 
 If you built with `make release`, use `./toda` instead of `./target/release/toda`.
@@ -75,10 +75,10 @@ The request requires one string parameter, even though the handler ignores its v
 {"jsonrpc":"2.0","result":"ok","id":1}
 ```
 
-To add a 100 ms delay to reads under the target mount, send:
+To delay each open of the workload's `io.txt` by 250 ms, send this request.
 
 ```json
-{"jsonrpc":"2.0","method":"update","params":[[{"type":"latency","path":"/var/run/test/**/*","methods":["READ"],"percent":100,"latency":"100ms"}]],"id":2}
+{"jsonrpc":"2.0","method":"update","params":[[{"type":"latency","path":"/mnt/toda-example/io.txt","methods":["OPEN"],"percent":100,"latency":"250ms"}]],"id":2}
 ```
 
 `update` takes one positional argument, an array of rules. Each successful update replaces the entire rule set. A successful update returns `"ok"` in `result`. Injector construction failures can also be returned as strings in `result`, so check the value as well as the JSON-RPC `error` field.
@@ -91,7 +91,7 @@ To clear all rules while keeping FUSE mounted, send:
 
 ### Rule fields
 
-Rules use a `type` field and camelCase field names. `percent` is the chance of injection for a matching operation. Use values from 0 to 100. Path filters match paths at the original mount location, not the internal `__chaosfs__<name>__` path.
+Rules use a `type` field and camelCase field names. `percent` is the chance of injection for a matching operation. Use values from 0 to 100. Path filters use the target mount's resolved path, with symlinks expanded.
 
 | Type | Effect | Additional fields |
 | --- | --- | --- |
@@ -104,7 +104,14 @@ Rules use a `type` field and camelCase field names. `percent` is the chance of i
 
 `attrOverride` requires `path` and does not have a `methods` filter. See [src/injector/injector_config.rs](src/injector/injector_config.rs) for the complete configuration types.
 
-The [latency example](config-examples/latency-example.json) and [data corruption example](config-examples/mistake-example.json) contain complete `update` requests. Change their paths to match your target and send each request as one line. [no-inject.json](config-examples/no-inject.json) contains only the empty rule array, `[]`. Wrap that array in an `update` request as shown above.
+The example files contain rule arrays for `io.txt` in the bundled workload. For another workload, set the paths to match your target. From the repository root, use `jq` to wrap a rule file in a one-line request.
+
+```sh
+jq -c '{jsonrpc: "2.0", method: "update", params: [.], id: 4}' \
+  examples/latency.json
+```
+
+Send the output to toda's standard input. The request `id` lets you match the response to the request.
 
 ### Options and recovery
 
@@ -121,6 +128,27 @@ If setup or recovery fails, toda immediately attempts to roll back unfinished re
 After successful recovery, toda attempts to remove the empty backing directory. A directory that is already absent needs no cleanup. Other cleanup failures produce a warning without failing mount recovery or deleting remaining contents.
 
 If FUSE mounting fails after toda moves the target mount, toda attempts to move it back before returning the setup error. If restoration also fails, the error reports both failures and the mount paths.
+
+### Try the Docker workload
+
+Run `make example` on x86-64 or `make example ARCH=arm64` on AArch64. This starts a privileged container named `toda-example` with a temporary filesystem at `/mnt/toda-example`. The workload prints how long opening `io.txt` takes, what it reads, and the reported modification time. It also writes to `mapped.txt` through a shared memory mapping and reads back through the file descriptor it opened at startup.
+
+Once the workload prints successful reads, start toda in the same container from a second terminal.
+
+```sh
+docker exec -it toda-example /toda --path /mnt/toda-example --verbose info
+```
+
+Send the `get_status` request above and check for `"ok"`. Generate a request for one of the rule files with the `jq` command above and paste it into the toda terminal. Each `update` replaces the current rule set.
+
+| Rule file | What to look for in the workload |
+| --- | --- |
+| [Latency](examples/latency.json) | Opening `io.txt` takes at least 250 ms. |
+| [Fault](examples/fault.json) | Opening `io.txt` reports an input/output error. |
+| [Attribute override](examples/attr-override.json) | `mtime` reads `2000-01-01T00:00:00Z`. |
+| [Data corruption](examples/mistake.json) | The quoted bytes read from `io.txt` include `\x00`. |
+
+Send the empty `update` request to clear the rules and check that `io.txt` reads normally again. Press Ctrl+C in the toda terminal and wait for `recovery completed`. Check that both files are still usable in the workload output, then stop the workload with Ctrl+C in its own terminal.
 
 ## Develop and test
 
@@ -157,8 +185,6 @@ cargo test --locked --test mount_injector_test -- --ignored --test-threads=1
 The tests use private mount namespaces to check FUSE setup rollback and recovery with empty or nonempty backing directories. They verify that the original mount and file reads and writes recover. CI runs these tests in a separate privileged step.
 
 CI also builds and runs Clippy on both architectures. These checks do not prove process replacement works. To verify replacement, run an injection and recovery cycle in the target PID and mount namespaces on each architecture. Check existing descriptors, working directories, and mappings before injection, with an active rule, and after recovery. User-mode CPU emulation does not provide native `ptrace` behavior for this check.
-
-`make example` builds and starts a privileged Docker container that repeatedly reads and writes files through a volume at `/var/run/test`. It is a workload for manual testing. It does not start toda or configure injection automatically.
 
 See [AGENTS.md](AGENTS.md) for the module map, change guidelines, and verification requirements.
 

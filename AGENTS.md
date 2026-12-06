@@ -34,7 +34,7 @@ Start with the row that matches the requested change. Read callers and related t
 | Shared helpers | `src/utils.rs`, `src/stop.rs` | Backing path construction and thread coordination. |
 | Verification | `tests/jsonrpc_test.rs`, `tests/posix_test.rs`, `tests/mount_injector_test.rs` | RPC handlers, FUSE filesystem behavior, and mount lifecycle integration tests. |
 | Build and release | `Cargo.toml`, `Cargo.lock`, `rust-toolchain`, `Dockerfile`, `Makefile`, `.github/workflows/` | Dependencies, toolchain, image builds, CI, and release packaging. |
-| Manual examples | `config-examples/`, `example/` | RPC configuration examples and a Go filesystem workload. |
+| Manual examples | `examples/*.json`, `examples/workload/` | RPC configuration examples and a Go filesystem workload. |
 
 ## Follow these editing rules
 
@@ -76,13 +76,13 @@ Before running POSIX tests, prepare a disposable environment. These tests recurs
 | CLI, mount, or process replacement | Run an injection and recovery cycle in the target PID and mount namespaces. | Check baseline I/O, the configured fault, rule updates or clearing, and restored I/O after SIGINT or SIGTERM. Exercise existing descriptors, working directories, or mappings affected by the change. |
 | Documentation only | Check paths, commands, and JSON examples against the source. Run `git diff --check`. | Does not require a runtime build. Do not install a toolchain or change host mount settings just to check prose. |
 
-Use `make example` only as a manual workload in an environment prepared for its mounts. It starts a privileged container and mounts host `/tmp`. It does not start toda or prove that injection works.
+Use `make example` to start the manual workload in a privileged Linux container with a disposable tmpfs. Run toda in the same container to verify injection and recovery as shown in README.md.
 
 On macOS or another unsupported host, use a disposable Linux environment of the target architecture for build and runtime checks. If that environment is unavailable, report those checks as not run. User-mode CPU emulation does not validate native `ptrace` behavior. Use native execution or full-system emulation for injection and recovery checks, and report which runtime paths remain unverified. Do not report source inspection, compilation, or existing CI configuration as proof of a successful injection and recovery cycle.
 
 ## Keep documentation aligned
 
-Keep README.md focused on building, using, and testing toda. Keep repository architecture and agent instructions here. Update README.md and `config-examples/` when CLI or configuration behavior changes.
+Keep README.md focused on building, using, and testing toda. Keep repository architecture and agent instructions here. Update README.md and the JSON-RPC examples in `examples/` when CLI or configuration behavior changes.
 
 Use the workflows as evidence of the configured checks, not proof that a local change passes them. CI builds, tests, and runs Clippy on native x86-64 and AArch64 runners. The release workflow builds each architecture on `v*` tags, then publishes both archives in one job. Make defaults to `ARCH=amd64` and accepts `ARCH=arm64`. The build image uses Debian 12 and the pinned Rust compiler. BuildKit shares Cargo registry and Git caches and separates target caches by compiler, base image, and architecture.
 
