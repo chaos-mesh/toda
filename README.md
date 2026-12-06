@@ -91,7 +91,7 @@ To clear all rules while keeping FUSE mounted, send:
 
 ### Rule fields
 
-Rules use a `type` field and camelCase field names. `percent` is the chance of injection for a matching operation. Use values from 0 to 100. Path filters use the target mount's resolved path, with symlinks expanded.
+Rules use a `type` field and camelCase field names. `percent` is the chance of injection for a matching operation. Use values from 0 to 100. Path filters use the mount path supplied with `--path`. If it contains a symlink, keep that symlink in the rule path.
 
 | Type | Effect | Additional fields |
 | --- | --- | --- |

@@ -1,13 +1,16 @@
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use nix::mount::{mount, MsFlags};
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::Pid;
 use procfs::process::{MountInfo, Process};
+use serde_json::{json, Value};
 use toda::mount_injector::MountInjector;
 
 #[test]
@@ -177,6 +180,85 @@ fn verify_recovery_cleanup(root: &Path, nonempty_backing: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux CAP_SYS_ADMIN, unshare, and /dev/fuse in a disposable environment"]
+fn cli_matches_write_rule_under_symlinked_mount_path() -> Result<()> {
+    in_mount_namespace(
+        "cli_matches_write_rule_under_symlinked_mount_path",
+        verify_symlinked_mount_rule,
+    )
+}
+
+fn verify_symlinked_mount_rule(root: &Path) -> Result<()> {
+    let target = root.join("target");
+    fs::create_dir(&target)?;
+    mount::<str, _, str, str>(
+        Some("tmpfs"),
+        &target,
+        Some("tmpfs"),
+        MsFlags::empty(),
+        None,
+    )?;
+    let original_mount_id = mount_at(&target)?.expect("tmpfs is mounted").mnt_id;
+    symlink(".", root.join("alias"))?;
+    let visible_target = root.join("alias/target");
+    let file = visible_target.join("filtered");
+    fs::write(&file, b"baseline")?;
+
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_toda"))
+            .arg("--path")
+            .arg(&visible_target)
+            .arg("--mount-only")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let update = json!({
+        "jsonrpc": "2.0", "method": "update", "id": 1,
+        "params": [[{
+            "type": "fault", "path": file, "methods": ["WRITE"], "percent": 100,
+            "faults": [{"errno": libc::EIO, "weight": 1}]
+        }]]
+    });
+    writeln!(child.0.stdin.as_mut().unwrap(), "{}", update)?;
+    let mut response = String::new();
+    BufReader::new(child.0.stdout.as_mut().unwrap()).read_line(&mut response)?;
+    let response: Value = serde_json::from_str(&response)?;
+    assert_eq!(response["result"], "ok", "update returned {}", response);
+
+    fs::write(visible_target.join("unfiltered"), b"allowed")?;
+    let error = fs::write(&file, b"blocked").expect_err("WRITE rule must match the alias path");
+    assert_eq!(error.raw_os_error(), Some(libc::EIO));
+
+    kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            assert!(status.success(), "toda exited with {}", status);
+            break;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "toda did not exit after SIGTERM");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        mount_at(&target)?.map(|m| m.mnt_id),
+        Some(original_mount_id)
+    );
+    fs::write(&file, b"restored")?;
+    assert_eq!(fs::read(&file)?, b"restored");
+    Ok(())
+}
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn in_mount_namespace(test_name: &str, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
