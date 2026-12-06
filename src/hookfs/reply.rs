@@ -19,6 +19,7 @@ pub enum Reply<'a> {
     Create(&'a mut Create),
     _Lock(&'a mut Lock),
     Xattr(&'a mut Xattr),
+    Ioctl(&'a mut Ioctl),
 }
 
 #[derive(Debug)]
@@ -159,6 +160,18 @@ impl Xattr {
     }
 }
 
+#[derive(Debug)]
+pub struct Ioctl {
+    pub result: i32,
+    pub data: Vec<u8>,
+}
+
+impl Ioctl {
+    pub fn new(result: i32, data: Vec<u8>) -> Self {
+        Self { result, data }
+    }
+}
+
 pub trait FsReply<T: Debug>: Sized {
     fn reply_ok(self, item: T);
     fn reply_err(self, err: fuser::Errno);
@@ -281,6 +294,15 @@ impl FsReply<Xattr> for ReplyXattr {
 impl FsReply<()> for ReplyEmpty {
     fn reply_ok(self, _: ()) {
         self.ok();
+    }
+    fn reply_err(self, err: fuser::Errno) {
+        self.error(err);
+    }
+}
+
+impl FsReply<Ioctl> for ReplyIoctl {
+    fn reply_ok(self, item: Ioctl) {
+        self.ioctl(item.result, item.data.as_slice());
     }
     fn reply_err(self, err: fuser::Errno) {
         self.error(err);
