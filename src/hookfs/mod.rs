@@ -257,7 +257,6 @@ struct InodeMap {
     fallback_generation_order: VecDeque<BackingKey>,
     primary_dev: Option<u64>,
     root_backing: Option<BackingKey>,
-    next_virtual_ino: u64,
 }
 
 impl InodeMap {
@@ -289,7 +288,6 @@ impl InodeMap {
             fallback_generation_order: VecDeque::new(),
             primary_dev,
             root_backing,
-            next_virtual_ino: VIRTUAL_INO_BASE,
         }
     }
 
@@ -297,17 +295,21 @@ impl InodeMap {
         self.primary_dev
     }
 
-    fn allocate_virtual_ino(&mut self) -> u64 {
+    fn probe_virtual_ino(&self, key: BackingKey) -> u64 {
+        let mut candidate = generation::derive_virtual_ino(key.0, key.1);
         loop {
-            let candidate = self.next_virtual_ino;
-            self.next_virtual_ino = if self.next_virtual_ino == u64::MAX {
-                VIRTUAL_INO_BASE
-            } else {
-                self.next_virtual_ino + 1
-            };
-            if candidate != 0 && candidate != FUSE_ROOT_ID && !self.nodes.contains_key(&candidate) {
+            let slot_usable = self
+                .nodes
+                .get(&candidate)
+                .is_none_or(|n| (n.backing_dev, n.backing_ino) == key);
+            if candidate >= VIRTUAL_INO_BASE && slot_usable {
                 return candidate;
             }
+            candidate = if candidate == u64::MAX {
+                VIRTUAL_INO_BASE
+            } else {
+                candidate + 1
+            };
         }
     }
 
@@ -420,6 +422,23 @@ impl InodeMap {
         None
     }
 
+    fn resolve_submount_readdir_ino(&self, backing_dev: u64, backing_ino: u64) -> u64 {
+        let key = (backing_dev, backing_ino);
+        if let Some(&existing) = self.backing_to_fuse.get(&key) {
+            return existing;
+        }
+        if let Some(&vid) = self.virtual_nodeids.get(&key) {
+            let slot_usable = self
+                .nodes
+                .get(&vid)
+                .is_none_or(|n| (n.backing_dev, n.backing_ino) == key);
+            if slot_usable {
+                return vid;
+            }
+        }
+        self.probe_virtual_ino(key)
+    }
+
     fn resolve_or_assign_fuse_ino(
         &mut self,
         backing_dev: u64,
@@ -457,6 +476,14 @@ impl InodeMap {
                 return vid;
             }
         }
+        let base = generation::derive_virtual_ino(backing_dev, backing_ino);
+        let base_usable = self
+            .nodes
+            .get(&base)
+            .is_none_or(|n| (n.backing_dev, n.backing_ino) == key);
+        if base_usable {
+            return base;
+        }
         if self.virtual_nodeids.len() >= MAX_RETAINED_VIRTUAL_IDS {
             let active = &self.backing_to_fuse;
             self.virtual_nodeids.retain(|k, _| active.contains_key(k));
@@ -464,7 +491,7 @@ impl InodeMap {
                 self.virtual_nodeids.clear();
             }
         }
-        let vid = self.allocate_virtual_ino();
+        let vid = self.probe_virtual_ino(key);
         self.virtual_nodeids.insert(key, vid);
         vid
     }
@@ -1799,23 +1826,18 @@ impl AsyncFileSystemImpl for HookFs {
             (backing_dev, entries)
         };
 
-        let is_submount = self.inode_map.read().await.primary_dev() != Some(dir_backing_dev);
-        let resolved_inos: Vec<u64> = if is_submount {
-            let mut inode_map = self.inode_map.write().await;
+        let resolved_inos: Vec<u64> = {
+            let inode_map = self.inode_map.read().await;
+            let is_submount = inode_map.primary_dev() != Some(dir_backing_dev);
             entries
                 .iter()
                 .map(|(entry_ino, _, _, name)| {
-                    if name == OsStr::new("..") {
-                        *entry_ino
+                    if is_submount && name != OsStr::new("..") {
+                        inode_map.resolve_submount_readdir_ino(dir_backing_dev, *entry_ino)
                     } else {
-                        inode_map.resolve_or_assign_fuse_ino(dir_backing_dev, *entry_ino, None)
+                        *entry_ino
                     }
                 })
-                .collect()
-        } else {
-            entries
-                .iter()
-                .map(|(entry_ino, _, _, _)| *entry_ino)
                 .collect()
         };
 
@@ -3382,6 +3404,36 @@ mod tests {
             false,
         ));
         assert_eq!((s1_reloaded_ino, s1_reloaded_gen), (s1_ino, s1_gen));
+
+        // Large submount directory (>65,536 files): readdir on all entries must match subsequent
+        // LOOKUP/stat for both the first and last entries without evicting or growing virtual_nodeids.
+        let first_d_ino = map.resolve_submount_readdir_ino(20, 10_000);
+        let mut last_d_ino = first_d_ino;
+        for ino in 10_001..80_000u64 {
+            last_d_ino = map.resolve_submount_readdir_ino(20, ino);
+        }
+        assert!(map.virtual_nodeids.is_empty());
+        let (first_lookup_ino, _) = map.register_entry(make_entry(
+            None,
+            20,
+            10_000,
+            FileType::RegularFile,
+            "/mnt/sub1/file-0",
+            BackingIdentity::None,
+            false,
+        ));
+        let (last_lookup_ino, _) = map.register_entry(make_entry(
+            None,
+            20,
+            79_999,
+            FileType::RegularFile,
+            "/mnt/sub1/file-69999",
+            BackingIdentity::None,
+            false,
+        ));
+        assert_eq!(first_lookup_ino, first_d_ino);
+        assert_eq!(last_lookup_ino, last_d_ino);
+        assert_ne!(first_lookup_ino, last_lookup_ino);
     }
 
     #[tokio::test]

@@ -295,7 +295,7 @@ fn ioctl_get_version(fd: RawFd) -> std::result::Result<u32, Errno> {
     Ok(version as u32)
 }
 
-fn fnv1a_nonzero_u32(bytes: impl Iterator<Item = u8>) -> u32 {
+fn fnv1a_u64(bytes: impl Iterator<Item = u8>) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let prime: u64 = 0x0000_0100_0000_01b3;
     for byte in bytes {
@@ -306,7 +306,11 @@ fn fnv1a_nonzero_u32(bytes: impl Iterator<Item = u8>) -> u32 {
     hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     hash ^= hash >> 27;
     hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
-    hash ^= hash >> 31;
+    hash ^ (hash >> 31)
+}
+
+fn fnv1a_nonzero_u32(bytes: impl Iterator<Item = u8>) -> u32 {
+    let hash = fnv1a_u64(bytes);
     let folded = ((hash >> 32) ^ hash) as u32;
     if folded == 0 {
         1
@@ -335,6 +339,26 @@ pub(crate) fn derive_fallback_base_generation(backing_dev: u64, backing_ino: u64
             .copied()
             .chain(backing_ino.to_le_bytes().iter().copied()),
     )
+}
+
+pub(crate) fn derive_virtual_ino(backing_dev: u64, backing_ino: u64) -> u64 {
+    const VIRTUAL_INO_MASK: u64 = 1u64 << 63;
+    const VIRTUAL_INO_MIN: u64 = VIRTUAL_INO_MASK + 1;
+    let hash = fnv1a_u64(
+        b"vnode".iter().copied().chain(
+            backing_dev
+                .to_le_bytes()
+                .iter()
+                .copied()
+                .chain(backing_ino.to_le_bytes().iter().copied()),
+        ),
+    );
+    let candidate = hash | VIRTUAL_INO_MASK;
+    if candidate < VIRTUAL_INO_MIN {
+        VIRTUAL_INO_MIN
+    } else {
+        candidate
+    }
 }
 
 #[cfg(test)]
@@ -393,6 +417,12 @@ mod tests {
         assert_eq!(b1, derive_fallback_base_generation(10, 42));
         assert_ne!(b1, derive_fallback_base_generation(11, 42));
         assert_ne!(b1, derive_fallback_base_generation(10, 43));
+
+        let v1 = derive_virtual_ino(20, 4);
+        assert!(v1 > (1u64 << 63));
+        assert_eq!(v1, derive_virtual_ino(20, 4));
+        assert_ne!(v1, derive_virtual_ino(21, 4));
+        assert_ne!(v1, derive_virtual_ino(20, 5));
     }
 
     #[test]
