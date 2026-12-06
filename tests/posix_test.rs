@@ -121,6 +121,172 @@ fn terminal_query_on_regular_file() {
 }
 
 #[test]
+fn ioctl_file_and_dir_passthrough() {
+    const FS_IOC_GETFLAGS: libc::Ioctl = 0x8008_6601;
+    const FS_IOC_SETFLAGS: libc::Ioctl = 0x4008_6602;
+    const FS_IOC_GETVERSION: libc::Ioctl = 0x8008_7601;
+    const FS_IOC_FSGETXATTR: libc::Ioctl = 0x801c_581f;
+    const FS_IOC_GETFSLABEL: libc::Ioctl = 0x8100_9431;
+    const FS_IOC_SETFSLABEL: libc::Ioctl = 0x4100_9432;
+    const FS_IOC_GETFSMAP: libc::Ioctl = 0xc0c0_583b;
+
+    fn run_ioctl_buf(
+        file: &File,
+        cmd: libc::Ioctl,
+        buf: &mut [u8],
+    ) -> Result<libc::c_int, nix::errno::Errno> {
+        let ret = unsafe { libc::ioctl(file.as_raw_fd(), cmd, buf.as_mut_ptr()) };
+        if ret == -1 {
+            Err(nix::errno::Errno::last())
+        } else {
+            Ok(ret)
+        }
+    }
+
+    let (test_path, _session) = init("ioctl_file_and_dir_passthrough");
+    let backend_path: PathBuf = ["/tmp/test_mnt_backend", "ioctl_file_and_dir_passthrough"]
+        .iter()
+        .collect();
+    let file_visible = test_path.join("file");
+    let file_backend = backend_path.join("file");
+    let dir_visible = test_path.join("dir");
+    let dir_backend = backend_path.join("dir");
+
+    write(&file_visible, b"ioctl test").unwrap();
+    std::fs::create_dir(&dir_visible).unwrap();
+
+    let mounted_file = File::open(&file_visible).unwrap();
+    let backing_file = File::open(&file_backend).unwrap();
+    let mounted_dir = File::open(&dir_visible).unwrap();
+    let backing_dir = File::open(&dir_backend).unwrap();
+
+    for (mounted, backing) in [(&mounted_file, &backing_file), (&mounted_dir, &backing_dir)] {
+        for cmd in [FS_IOC_GETFLAGS, FS_IOC_GETVERSION] {
+            let mut mounted_buf = [0xaa_u8; 8];
+            let mut backing_buf = [0xaa_u8; 8];
+            let mounted_res = run_ioctl_buf(mounted, cmd, &mut mounted_buf);
+            let backing_res = run_ioctl_buf(backing, cmd, &mut backing_buf);
+            assert_eq!(mounted_res, backing_res);
+            if mounted_res.is_ok() {
+                assert_eq!(mounted_buf[..4], backing_buf[..4]);
+                assert_eq!(mounted_buf[4..], [0xaa; 4]);
+            }
+        }
+
+        for (cmd, size) in [(FS_IOC_FSGETXATTR, 28usize), (FS_IOC_GETFSLABEL, 256usize)] {
+            let mut mounted_buf = vec![0u8; size];
+            let mut backing_buf = vec![0u8; size];
+            let mounted_res = run_ioctl_buf(mounted, cmd, &mut mounted_buf);
+            let backing_res = run_ioctl_buf(backing, cmd, &mut backing_buf);
+            assert_eq!(mounted_res, backing_res);
+            if mounted_res.is_ok() {
+                assert_eq!(mounted_buf, backing_buf);
+            }
+        }
+    }
+
+    let mut val: libc::c_long = 0;
+    assert_eq!(
+        unsafe {
+            libc::ioctl(
+                mounted_file.as_raw_fd(),
+                FS_IOC_SETFLAGS,
+                &mut val as *mut libc::c_long,
+            )
+        },
+        -1
+    );
+    assert_eq!(nix::errno::Errno::last(), nix::errno::Errno::ENOTTY);
+
+    let mut label = [0u8; 256];
+    assert_eq!(
+        run_ioctl_buf(&mounted_file, FS_IOC_SETFSLABEL, &mut label),
+        Err(nix::errno::Errno::ENOTTY)
+    );
+
+    let mut fsmap = [0u8; 192];
+    assert_eq!(
+        run_ioctl_buf(&mounted_file, FS_IOC_GETFSMAP, &mut fsmap),
+        Err(nix::errno::Errno::ENOTTY)
+    );
+}
+
+#[test]
+fn ioctl_fault_injection() {
+    const FS_IOC_GETFLAGS: libc::Ioctl = 0x8008_6601;
+
+    let (test_path, session) = init("ioctl_fault_injection");
+    let backend_path: PathBuf = ["/tmp/test_mnt_backend", "ioctl_fault_injection"]
+        .iter()
+        .collect();
+    let file_visible = test_path.join("file");
+    let file_backend = backend_path.join("file");
+    let dir_visible = test_path.join("dir");
+    let dir_backend = backend_path.join("dir");
+
+    write(&file_visible, b"fault test").unwrap();
+    std::fs::create_dir(&dir_visible).unwrap();
+
+    let mounted_file = File::open(&file_visible).unwrap();
+    let backing_file = File::open(&file_backend).unwrap();
+    let mounted_dir = File::open(&dir_visible).unwrap();
+    let backing_dir = File::open(&dir_backend).unwrap();
+
+    session.hookfs.enable_injection();
+    let rpc = RpcImpl::new(Mutex::new(Ok(())), Some(session.hookfs.clone()));
+    let rules = serde_json::from_value(serde_json::json!([{
+        "type": "fault",
+        "path": file_visible,
+        "methods": ["IOCTL"],
+        "percent": 100,
+        "faults": [{"errno": libc::EIO, "weight": 1}]
+    }]))
+    .unwrap();
+    assert_eq!(rpc.update(rules).unwrap(), "ok");
+
+    let mut flags: libc::c_long = 0;
+    assert_eq!(
+        unsafe { libc::ioctl(mounted_file.as_raw_fd(), FS_IOC_GETFLAGS, &mut flags) },
+        -1
+    );
+    assert_eq!(nix::errno::Errno::last(), nix::errno::Errno::EIO);
+
+    let rules = serde_json::from_value(serde_json::json!([{
+        "type": "fault",
+        "path": dir_visible,
+        "methods": ["IOCTL"],
+        "percent": 100,
+        "faults": [{"errno": libc::EIO, "weight": 1}]
+    }]))
+    .unwrap();
+    assert_eq!(rpc.update(rules).unwrap(), "ok");
+
+    assert_eq!(
+        unsafe { libc::ioctl(mounted_dir.as_raw_fd(), FS_IOC_GETFLAGS, &mut flags) },
+        -1
+    );
+    assert_eq!(nix::errno::Errno::last(), nix::errno::Errno::EIO);
+
+    assert_eq!(rpc.update(Vec::new()).unwrap(), "ok");
+
+    for (mounted, backing) in [(&mounted_file, &backing_file), (&mounted_dir, &backing_dir)] {
+        let mut mounted_flags: libc::c_long = 0;
+        let mut backing_flags: libc::c_long = 0;
+        let mounted_ret =
+            unsafe { libc::ioctl(mounted.as_raw_fd(), FS_IOC_GETFLAGS, &mut mounted_flags) };
+        let mounted_err = (mounted_ret == -1).then(nix::errno::Errno::last);
+        let backing_ret =
+            unsafe { libc::ioctl(backing.as_raw_fd(), FS_IOC_GETFLAGS, &mut backing_flags) };
+        let backing_err = (backing_ret == -1).then(nix::errno::Errno::last);
+        assert_eq!(mounted_ret, backing_ret);
+        assert_eq!(mounted_err, backing_err);
+        if mounted_ret != -1 {
+            assert_eq!(mounted_flags as u32, backing_flags as u32);
+        }
+    }
+}
+
+#[test]
 fn symlink_readlink() {
     let (test_path, _session) = init("symlink_readlink");
 

@@ -6,7 +6,7 @@ mod utils;
 
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr, OsString};
-use std::os::fd::{BorrowedFd, IntoRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1216,6 +1216,40 @@ impl AsyncFileSystemImpl for HookFs {
         error!("unimplemented");
         reply.error(fuser::Errno::ENOSYS);
     }
+
+    #[instrument(skip(self, in_data))]
+    async fn ioctl(
+        &self,
+        _ino: u64,
+        fh: u64,
+        flags: IoctlFlags,
+        cmd: u32,
+        in_data: Vec<u8>,
+        out_size: u32,
+    ) -> Result<Ioctl> {
+        trace!("ioctl");
+        let (fd, path) = if flags.contains(IoctlFlags::FUSE_IOCTL_DIR) {
+            let opened_dirs = self.opened_dirs.read().await;
+            let dir = opened_dirs.get(fh as usize)?;
+            let path = dir.original_path().to_owned();
+            let fd = nix::unistd::dup(dir.as_fd())?;
+            (fd, path)
+        } else {
+            let opened_files = self.opened_files.read().await;
+            let file = opened_files.get(fh as usize)?;
+            let path = file.original_path().to_owned();
+            let fd = nix::unistd::dup(unsafe { BorrowedFd::borrow_raw(file.fd) })?;
+            (fd, path)
+        };
+        inject!(self, IOCTL, &path);
+
+        let (buf_len, reply_len) = validate_ioctl(flags, cmd, in_data.len(), out_size)?;
+        let (ret, out_data) = async_ioctl(fd, cmd, in_data, reply_len, buf_len).await?;
+
+        let mut reply = Ioctl::new(ret, out_data);
+        inject_reply!(self, IOCTL, &path, reply, Ioctl);
+        Ok(reply)
+    }
 }
 
 async fn async_setxattr(path: CString, name: CString, data: Vec<u8>, flags: i32) -> Result<()> {
@@ -1393,6 +1427,104 @@ async fn async_open(path: &Path, filtered_flags: OFlag, mode: stat::Mode) -> Res
 
 async fn async_close(fd: RawFd) -> Result<()> {
     Ok(spawn_blocking(move || close(fd)).await??)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AllowedIoctl {
+    cmd: u32,
+    in_len: usize,
+    out_lens: &'static [usize],
+    buf_len: usize,
+    reply_len: usize,
+}
+
+// Explicit allowlist of fixed-size, read-only filesystem ioctls that require
+// no privileges beyond holding an open descriptor and cannot write past `buf_len`.
+const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
+const FS_IOC_GETVERSION: u32 = 0x8008_7601;
+const FS_IOC_FSGETXATTR: u32 = 0x801c_581f;
+const FS_IOC_GETFSLABEL: u32 = 0x8100_9431;
+
+const ALLOWED_IOCTLS: &[AllowedIoctl] = &[
+    // Both FS_IOC_GETFLAGS and FS_IOC_GETVERSION encode sizeof(long) (8) in
+    // their 64-bit ioctl numbers, but Linux filesystems and callers like
+    // e2fsprogs (lsattr) read/write a 4-byte int. Linux >= 5.13
+    // fuse_fileattr_get sends out_size = 4 for FS_IOC_GETFLAGS, while older
+    // kernels and FS_IOC_GETVERSION send out_size = 8. Cap replies to 4 bytes
+    // so FUSE never overwrites memory past a caller's 4-byte buffer.
+    AllowedIoctl {
+        cmd: FS_IOC_GETFLAGS,
+        in_len: 0,
+        out_lens: &[4, 8],
+        buf_len: 8,
+        reply_len: 4,
+    },
+    AllowedIoctl {
+        cmd: FS_IOC_GETVERSION,
+        in_len: 0,
+        out_lens: &[8],
+        buf_len: 8,
+        reply_len: 4,
+    },
+    AllowedIoctl {
+        cmd: FS_IOC_FSGETXATTR,
+        in_len: 0,
+        out_lens: &[28],
+        buf_len: 28,
+        reply_len: 28,
+    },
+    AllowedIoctl {
+        cmd: FS_IOC_GETFSLABEL,
+        in_len: 0,
+        out_lens: &[256],
+        buf_len: 256,
+        reply_len: 256,
+    },
+];
+
+fn validate_ioctl(
+    flags: IoctlFlags,
+    cmd: u32,
+    in_len: usize,
+    out_size: u32,
+) -> Result<(usize, usize)> {
+    if (flags.bits() & !IoctlFlags::FUSE_IOCTL_DIR.bits()) != 0 {
+        return Err(Error::Sys(Errno::ENOTTY));
+    }
+
+    let Some(spec) = ALLOWED_IOCTLS.iter().find(|entry| entry.cmd == cmd) else {
+        return Err(Error::Sys(Errno::ENOTTY));
+    };
+
+    let out_len = out_size as usize;
+    if in_len != spec.in_len || !spec.out_lens.contains(&out_len) {
+        return Err(Error::Sys(Errno::EINVAL));
+    }
+
+    let reply_len = spec.reply_len.min(out_len);
+    debug_assert!(in_len <= spec.buf_len && reply_len <= spec.buf_len);
+    Ok((spec.buf_len, reply_len))
+}
+
+async fn async_ioctl(
+    fd: OwnedFd,
+    cmd: u32,
+    in_data: Vec<u8>,
+    out_len: usize,
+    buf_len: usize,
+) -> Result<(i32, Vec<u8>)> {
+    spawn_blocking(move || {
+        let mut buf = vec![0u8; buf_len];
+        buf[..in_data.len()].copy_from_slice(&in_data);
+        let ret = unsafe { libc::ioctl(fd.as_raw_fd(), cmd as libc::Ioctl, buf.as_mut_ptr()) };
+        if ret == -1 {
+            Err(Error::last())
+        } else {
+            buf.truncate(out_len);
+            Ok((ret, buf))
+        }
+    })
+    .await?
 }
 
 #[cfg(test)]
@@ -1788,5 +1920,402 @@ mod tests {
             Err(Error::FhNotFound { .. })
         ));
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn backing_ioctl(
+        path: &Path,
+        cmd: u32,
+        in_data: &[u8],
+        out_size: usize,
+        buf_len: usize,
+    ) -> std::result::Result<(i32, Vec<u8>), Errno> {
+        let file = std::fs::File::open(path).unwrap();
+        let mut buf = vec![0u8; buf_len];
+        buf[..in_data.len()].copy_from_slice(in_data);
+        let ret = unsafe { libc::ioctl(file.as_raw_fd(), cmd as libc::Ioctl, buf.as_mut_ptr()) };
+        if ret == -1 {
+            Err(Errno::last())
+        } else {
+            buf.truncate(out_size);
+            Ok((ret, buf))
+        }
+    }
+
+    #[test]
+    fn validate_ioctl_enforces_allowlist_flags_and_sizes() {
+        for flags in [IoctlFlags::empty(), IoctlFlags::FUSE_IOCTL_DIR] {
+            assert_eq!(
+                validate_ioctl(flags, FS_IOC_GETFLAGS, 0, 4).unwrap(),
+                (8, 4)
+            );
+            assert_eq!(
+                validate_ioctl(flags, FS_IOC_GETFLAGS, 0, 8).unwrap(),
+                (8, 4)
+            );
+            assert_eq!(
+                validate_ioctl(flags, FS_IOC_GETVERSION, 0, 8).unwrap(),
+                (8, 4)
+            );
+            assert_eq!(
+                validate_ioctl(flags, FS_IOC_FSGETXATTR, 0, 28).unwrap(),
+                (28, 28)
+            );
+            assert_eq!(
+                validate_ioctl(flags, FS_IOC_GETFSLABEL, 0, 256).unwrap(),
+                (256, 256)
+            );
+        }
+
+        for (cmd, bad_in, bad_out) in [
+            (FS_IOC_GETFLAGS, 0, 2),
+            (FS_IOC_GETFLAGS, 4, 4),
+            (FS_IOC_GETVERSION, 0, 4),
+            (FS_IOC_GETVERSION, 8, 8),
+            (FS_IOC_FSGETXATTR, 0, 4),
+            (FS_IOC_FSGETXATTR, 1, 28),
+            (FS_IOC_GETFSLABEL, 0, 128),
+            (FS_IOC_GETFSLABEL, 1, 256),
+        ] {
+            assert!(matches!(
+                validate_ioctl(IoctlFlags::empty(), cmd, bad_in, bad_out),
+                Err(Error::Sys(Errno::EINVAL))
+            ));
+        }
+
+        for disallowed in [
+            IoctlFlags::FUSE_IOCTL_COMPAT,
+            IoctlFlags::FUSE_IOCTL_UNRESTRICTED,
+            IoctlFlags::FUSE_IOCTL_RETRY,
+            IoctlFlags::FUSE_IOCTL_32BIT,
+            IoctlFlags::FUSE_IOCTL_COMPAT_X32,
+            IoctlFlags::from_bits_retain(1 << 31),
+        ] {
+            assert!(matches!(
+                validate_ioctl(disallowed, FS_IOC_GETFLAGS, 0, 4),
+                Err(Error::Sys(Errno::ENOTTY))
+            ));
+        }
+
+        for (cmd, in_len, out_size) in [
+            (libc::TCGETS as u32, 0, 0),
+            (0xc0c0_583b, 192, 192), // FS_IOC_GETFSMAP
+            (0x4100_9432, 256, 0),   // FS_IOC_SETFSLABEL
+            (0x4008_6602, 4, 0),     // FS_IOC_SETFLAGS
+            (0x401c_5820, 28, 0),    // FS_IOC_FSSETXATTR
+            (0x4008_7602, 8, 0),     // FS_IOC_SETVERSION
+            (0xc018_5879, 24, 24),   // FITRIM
+            (0xc020_660b, 32, 32),   // FS_IOC_FIEMAP
+        ] {
+            assert!(matches!(
+                validate_ioctl(IoctlFlags::empty(), cmd, in_len, out_size),
+                Err(Error::Sys(Errno::ENOTTY))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn ioctl_passthrough_for_files_and_directories() {
+        let (directory, fs) = getattr_test_fs("ioctl-passthrough");
+        let file_path = directory.join("file");
+        let dir_path = directory.join("dir");
+        std::fs::write(&file_path, b"payload").unwrap();
+        std::fs::create_dir(&dir_path).unwrap();
+
+        let file_stat = fs.lookup(1, "file".into()).await.unwrap().stat;
+        let dir_stat = fs.lookup(1, "dir".into()).await.unwrap().stat;
+        let file_fh = fs.open(file_stat.ino.0, libc::O_RDWR).await.unwrap().fh;
+        let dir_fh = fs.opendir(dir_stat.ino.0, libc::O_RDONLY).await.unwrap().fh;
+        assert_eq!(file_fh, dir_fh);
+
+        for (cmd, in_data, out_size) in [
+            (libc::TCGETS as u32, Vec::new(), 0),
+            (0x4008_6602, vec![0u8; 4], 0),     // FS_IOC_SETFLAGS
+            (0x4100_9432, vec![0u8; 256], 0),   // FS_IOC_SETFSLABEL
+            (0xc0c0_583b, vec![0u8; 192], 192), // FS_IOC_GETFSMAP
+        ] {
+            assert!(matches!(
+                fs.ioctl(
+                    file_stat.ino.0,
+                    file_fh,
+                    IoctlFlags::empty(),
+                    cmd,
+                    in_data,
+                    out_size
+                )
+                .await,
+                Err(Error::Sys(Errno::ENOTTY))
+            ));
+        }
+
+        for (ino, fh, flags, path) in [
+            (file_stat.ino.0, file_fh, IoctlFlags::empty(), &file_path),
+            (
+                dir_stat.ino.0,
+                dir_fh,
+                IoctlFlags::FUSE_IOCTL_DIR,
+                &dir_path,
+            ),
+        ] {
+            for (cmd, out_size, reply_len, buf_len) in [
+                (FS_IOC_GETFLAGS, 4u32, 4usize, 8usize),
+                (FS_IOC_GETFLAGS, 8u32, 4usize, 8usize),
+                (FS_IOC_FSGETXATTR, 28u32, 28usize, 28usize),
+                (FS_IOC_GETVERSION, 8u32, 4usize, 8usize),
+                (FS_IOC_GETFSLABEL, 256u32, 256usize, 256usize),
+            ] {
+                let expected = backing_ioctl(path, cmd, &[], reply_len, buf_len);
+                let actual = fs.ioctl(ino, fh, flags, cmd, Vec::new(), out_size).await;
+                match (expected, actual) {
+                    (Ok((ret, data)), Ok(reply)) => {
+                        assert_eq!(reply.result, ret);
+                        assert_eq!(reply.data.len(), reply_len);
+                        assert_eq!(reply.data, data);
+                    }
+                    (Err(exp_err), Err(Error::Sys(act_err))) => {
+                        assert_eq!(act_err, exp_err);
+                    }
+                    (exp, act) => {
+                        panic!(
+                            "ioctl {:#x} mismatch: expected {:?}, got {:?}",
+                            cmd, exp, act
+                        )
+                    }
+                }
+            }
+        }
+
+        fs.release(file_stat.ino.0, file_fh, 0, None, false)
+            .await
+            .unwrap();
+        fs.releasedir(dir_stat.ino.0, dir_fh, 0).await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ioctl_fault_and_latency_injection() {
+        let (directory, fs) = getattr_test_fs("ioctl-inject");
+        let file_path = directory.join("file");
+        let other_path = directory.join("other");
+        let dir_path = directory.join("dir");
+        std::fs::write(&file_path, b"file").unwrap();
+        std::fs::write(&other_path, b"other").unwrap();
+        std::fs::create_dir(&dir_path).unwrap();
+
+        let file_ino = fs.lookup(1, "file".into()).await.unwrap().stat.ino.0;
+        let other_ino = fs.lookup(1, "other".into()).await.unwrap().stat.ino.0;
+        let dir_ino = fs.lookup(1, "dir".into()).await.unwrap().stat.ino.0;
+        let file_fh = fs.open(file_ino, libc::O_RDONLY).await.unwrap().fh;
+        let other_fh = fs.open(other_ino, libc::O_RDONLY).await.unwrap().fh;
+        let dir_fh = fs.opendir(dir_ino, libc::O_RDONLY).await.unwrap().fh;
+
+        let visible_file = fs.rebuild_path(&file_path).unwrap();
+        let visible_dir = fs.rebuild_path(&dir_path).unwrap();
+        let baseline_file = backing_ioctl(&file_path, FS_IOC_GETFLAGS, &[], 4, 8);
+        let baseline_other = backing_ioctl(&other_path, FS_IOC_GETFLAGS, &[], 4, 8);
+        let baseline_dir = backing_ioctl(&dir_path, FS_IOC_GETFLAGS, &[], 4, 8);
+
+        *fs.injector.write().await = MultiInjector::build(
+            serde_json::from_value(serde_json::json!([{
+                "type": "fault", "path": visible_file, "methods": ["IOCTL"],
+                "percent": 100, "faults": [{"errno": libc::EIO, "weight": 1}]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        fs.enable_injection();
+
+        assert!(matches!(
+            fs.ioctl(
+                file_ino,
+                file_fh,
+                IoctlFlags::empty(),
+                FS_IOC_GETFLAGS,
+                Vec::new(),
+                4
+            )
+            .await,
+            Err(Error::Sys(Errno::EIO))
+        ));
+
+        let other_res = fs
+            .ioctl(
+                other_ino,
+                other_fh,
+                IoctlFlags::empty(),
+                FS_IOC_GETFLAGS,
+                Vec::new(),
+                4,
+            )
+            .await;
+        match (&baseline_other, other_res) {
+            (Ok((ret, data)), Ok(reply)) => {
+                assert_eq!(reply.result, *ret);
+                assert_eq!(&reply.data, data);
+            }
+            (Err(exp_err), Err(Error::Sys(act_err))) => assert_eq!(act_err, *exp_err),
+            (exp, act) => panic!("unexpected other file ioctl result: {:?} vs {:?}", exp, act),
+        }
+
+        let dir_res = fs
+            .ioctl(
+                dir_ino,
+                dir_fh,
+                IoctlFlags::FUSE_IOCTL_DIR,
+                FS_IOC_GETFLAGS,
+                Vec::new(),
+                4,
+            )
+            .await;
+        match (&baseline_dir, dir_res) {
+            (Ok((ret, data)), Ok(reply)) => {
+                assert_eq!(reply.result, *ret);
+                assert_eq!(&reply.data, data);
+            }
+            (Err(exp_err), Err(Error::Sys(act_err))) => assert_eq!(act_err, *exp_err),
+            (exp, act) => panic!("unexpected dir ioctl result: {:?} vs {:?}", exp, act),
+        }
+
+        *fs.injector.write().await = MultiInjector::build(
+            serde_json::from_value(serde_json::json!([{
+                "type": "fault", "path": visible_dir, "methods": ["IOCTL"],
+                "percent": 100, "faults": [{"errno": libc::EIO, "weight": 1}]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            fs.ioctl(
+                dir_ino,
+                dir_fh,
+                IoctlFlags::FUSE_IOCTL_DIR,
+                FS_IOC_GETFLAGS,
+                Vec::new(),
+                4
+            )
+            .await,
+            Err(Error::Sys(Errno::EIO))
+        ));
+
+        *fs.injector.write().await = MultiInjector::build(
+            serde_json::from_value(serde_json::json!([{
+                "type": "fault", "path": visible_file, "methods": ["READ"],
+                "percent": 100, "faults": [{"errno": libc::EIO, "weight": 1}]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let file_res = fs
+            .ioctl(
+                file_ino,
+                file_fh,
+                IoctlFlags::empty(),
+                FS_IOC_GETFLAGS,
+                Vec::new(),
+                4,
+            )
+            .await;
+        match (&baseline_file, file_res) {
+            (Ok((ret, data)), Ok(reply)) => {
+                assert_eq!(reply.result, *ret);
+                assert_eq!(&reply.data, data);
+            }
+            (Err(exp_err), Err(Error::Sys(act_err))) => assert_eq!(act_err, *exp_err),
+            (exp, act) => panic!(
+                "READ filter unexpectedly affected ioctl: {:?} vs {:?}",
+                exp, act
+            ),
+        }
+
+        *fs.injector.write().await = MultiInjector::build(
+            serde_json::from_value(serde_json::json!([{
+                "type": "fault", "path": visible_file, "methods": [],
+                "percent": 100, "faults": [{"errno": libc::EIO, "weight": 1}]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            fs.ioctl(
+                file_ino,
+                file_fh,
+                IoctlFlags::empty(),
+                FS_IOC_GETFLAGS,
+                Vec::new(),
+                4
+            )
+            .await,
+            Err(Error::Sys(Errno::EIO))
+        ));
+
+        *fs.injector.write().await = MultiInjector::build(
+            serde_json::from_value(serde_json::json!([{
+                "type": "latency", "path": visible_file, "methods": ["IOCTL"],
+                "percent": 100, "latency": "10s"
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let fs = std::sync::Arc::new(fs);
+        let delayed_fs = fs.clone();
+        let request = tokio::spawn(async move {
+            delayed_fs
+                .ioctl(
+                    file_ino,
+                    file_fh,
+                    IoctlFlags::empty(),
+                    FS_IOC_GETFLAGS,
+                    Vec::new(),
+                    4,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while fs.injector.try_write().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let release_other = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fs.release(other_ino, other_fh, 0, None, false),
+        )
+        .await;
+        let release_target = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fs.release(file_ino, file_fh, 0, None, false),
+        )
+        .await;
+        if release_other.is_ok() && release_target.is_ok() {
+            assert!(!request.is_finished());
+        }
+        fs.injector.read().await.interrupt();
+        let delayed_res = request.await.unwrap();
+        if release_other.is_err() {
+            fs.release(other_ino, other_fh, 0, None, false)
+                .await
+                .unwrap();
+        }
+        if release_target.is_err() {
+            fs.release(file_ino, file_fh, 0, None, false).await.unwrap();
+        }
+        fs.releasedir(dir_ino, dir_fh, 0).await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+
+        release_other
+            .expect("IOCTL latency blocked an unrelated release")
+            .unwrap();
+        release_target
+            .expect("IOCTL latency blocked target file release")
+            .unwrap();
+        match (baseline_file, delayed_res) {
+            (Ok((ret, data)), Ok(reply)) => {
+                assert_eq!(reply.result, ret);
+                assert_eq!(reply.data, data);
+            }
+            (Err(exp_err), Err(Error::Sys(act_err))) => assert_eq!(act_err, exp_err),
+            (exp, act) => panic!("delayed ioctl result mismatch: {:?} vs {:?}", exp, act),
+        }
     }
 }
