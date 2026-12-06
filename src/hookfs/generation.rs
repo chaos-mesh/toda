@@ -295,6 +295,33 @@ fn ioctl_get_version(fd: RawFd) -> std::result::Result<u32, Errno> {
     Ok(version as u32)
 }
 
+pub(crate) fn derive_generation_from_handle(handle: &OpaqueFileHandle) -> u32 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let prime: u64 = 0x0000_0100_0000_01b3;
+    for byte in handle
+        .handle_type
+        .to_le_bytes()
+        .iter()
+        .copied()
+        .chain((handle.bytes.len() as u32).to_le_bytes().iter().copied())
+        .chain(handle.bytes.iter().copied())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(prime);
+    }
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^= hash >> 31;
+    let folded = ((hash >> 32) ^ hash) as u32;
+    if folded == 0 {
+        1
+    } else {
+        folded
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -324,6 +351,27 @@ mod tests {
     #[test]
     fn fs_ioc_getversion_constant_matches_linux_uapi() {
         assert_eq!(FS_IOC_GETVERSION, 0x8008_7601);
+    }
+
+    #[test]
+    fn derive_generation_from_handle_is_deterministic_nonzero_and_sensitive() {
+        let h1 = OpaqueFileHandle {
+            handle_type: 1,
+            bytes: vec![0xaa, 0xbb, 0xcc, 0xdd],
+        };
+        let h2 = OpaqueFileHandle {
+            handle_type: 2,
+            bytes: vec![0xaa, 0xbb, 0xcc, 0xdd],
+        };
+        let h3 = OpaqueFileHandle {
+            handle_type: 1,
+            bytes: vec![0xaa, 0xbb, 0xcc, 0xde],
+        };
+        let g1 = derive_generation_from_handle(&h1);
+        assert_ne!(g1, 0);
+        assert_eq!(g1, derive_generation_from_handle(&h1));
+        assert_ne!(g1, derive_generation_from_handle(&h2));
+        assert_ne!(g1, derive_generation_from_handle(&h3));
     }
 
     #[test]

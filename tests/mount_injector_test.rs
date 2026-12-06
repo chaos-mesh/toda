@@ -252,6 +252,127 @@ fn verify_symlinked_mount_rule(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Linux CAP_SYS_ADMIN, unshare, and /dev/fuse in a disposable environment"]
+fn submount_same_inode_keeps_open_file_readable() -> Result<()> {
+    in_mount_namespace(
+        "submount_same_inode_keeps_open_file_readable",
+        verify_submount_inode_isolation,
+    )
+}
+
+fn verify_submount_inode_isolation(root: &Path) -> Result<()> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::FileExt;
+
+    let target = root.join("target");
+    let src1 = root.join("src1");
+    let src2 = root.join("src2");
+    for dir in [&target, &src1, &src2] {
+        fs::create_dir(dir)?;
+        mount::<str, _, str, str>(Some("tmpfs"), dir, Some("tmpfs"), MsFlags::empty(), None)?;
+    }
+
+    // Repro 2a fixture: direct tmpfs submounts whose roots both have backing st_ino == 1.
+    let direct_sub1 = target.join("direct_sub1");
+    let direct_sub2 = target.join("direct_sub2");
+    for dir in [&direct_sub1, &direct_sub2] {
+        fs::create_dir(dir)?;
+        mount::<str, _, str, str>(Some("tmpfs"), dir, Some("tmpfs"), MsFlags::empty(), None)?;
+    }
+    fs::write(direct_sub1.join("d1.txt"), b"direct-1")?;
+    fs::write(direct_sub2.join("d2.txt"), b"direct-2")?;
+
+    // Repro 2b fixture: non-root bind submounts whose directory inos differ, while f1/f2 collide.
+    fs::create_dir(src1.join("d1"))?;
+    fs::write(src1.join("pad"), b"")?;
+    fs::write(src1.join("d1/f1"), b"from-sub1")?;
+
+    fs::write(src2.join("pad"), b"")?;
+    fs::create_dir(src2.join("d2"))?;
+    fs::write(src2.join("d2/f2"), b"from-sub2")?;
+
+    let sub1 = target.join("sub1");
+    let sub2 = target.join("sub2");
+    fs::create_dir(&sub1)?;
+    fs::create_dir(&sub2)?;
+    mount::<_, _, str, str>(Some(&src1.join("d1")), &sub1, None, MsFlags::MS_BIND, None)?;
+    mount::<_, _, str, str>(Some(&src2.join("d2")), &sub2, None, MsFlags::MS_BIND, None)?;
+
+    let backing_f1 = fs::metadata(sub1.join("f1"))?;
+    let backing_f2 = fs::metadata(sub2.join("f2"))?;
+    assert_eq!(backing_f1.ino(), backing_f2.ino());
+    assert_ne!(backing_f1.dev(), backing_f2.dev());
+
+    let original_mount_id = mount_at(&target)?.expect("tmpfs is mounted").mnt_id;
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_toda"))
+            .arg("--path")
+            .arg(&target)
+            .arg("--mount-only")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let get_status = json!({"jsonrpc": "2.0", "method": "get_status", "params": [""], "id": 1});
+    writeln!(child.0.stdin.as_mut().unwrap(), "{}", get_status)?;
+    let mut response = String::new();
+    BufReader::new(child.0.stdout.as_mut().unwrap()).read_line(&mut response)?;
+    let response: Value = serde_json::from_str(&response)?;
+    assert_eq!(response["result"], "ok", "get_status returned {}", response);
+
+    // Check direct tmpfs submounts (backing root st_ino == 1).
+    let d1_file = fs::File::open(direct_sub1.join("d1.txt"))?;
+    let mut buf = [0u8; 16];
+    let n = d1_file.read_at(&mut buf, 0)?;
+    assert_eq!(&buf[..n], b"direct-1");
+    assert_eq!(fs::read(direct_sub2.join("d2.txt"))?, b"direct-2");
+    let n = d1_file.read_at(&mut buf, 0)?;
+    assert_eq!(&buf[..n], b"direct-1");
+    assert_eq!(d1_file.metadata()?.len(), 8);
+    nix::unistd::close(OwnedFd::from(d1_file))?;
+
+    // Check bind-mounted submounts where f1 and f2 share backing st_ino on distinct st_devs.
+    let f1_file = fs::File::open(sub1.join("f1"))?;
+    let f1_fuse_ino = f1_file.metadata()?.ino();
+    let n = f1_file.read_at(&mut buf, 0)?;
+    assert_eq!(&buf[..n], b"from-sub1");
+
+    let f2_meta = fs::metadata(sub2.join("f2"))?;
+    assert_ne!(f2_meta.ino(), f1_fuse_ino);
+    assert_eq!(fs::read(sub2.join("f2"))?, b"from-sub2");
+
+    // Lookup of f2 must not invalidate f1's open inode/fd.
+    let n = f1_file.read_at(&mut buf, 0)?;
+    assert_eq!(&buf[..n], b"from-sub1");
+    let f1_meta_after = f1_file.metadata()?;
+    assert_eq!(f1_meta_after.ino(), f1_fuse_ino);
+    assert_eq!(f1_meta_after.len(), 9);
+    nix::unistd::close(OwnedFd::from(f1_file))?;
+
+    // Directory listing on submounts still resolves entries cleanly.
+    let sub1_names: Vec<_> = fs::read_dir(&sub1)?
+        .map(|e| e.map(|entry| entry.file_name()))
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(sub1_names, vec![std::ffi::OsString::from("f1")]);
+
+    kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            assert!(status.success(), "toda exited with {}", status);
+            break;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "toda did not exit after SIGTERM");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        mount_at(&target)?.map(|m| m.mnt_id),
+        Some(original_mount_id)
+    );
+    Ok(())
+}
+
 struct KillOnDrop(Child);
 
 impl Drop for KillOnDrop {

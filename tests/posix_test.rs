@@ -692,6 +692,110 @@ fn generation_recreate_links_and_special_files() {
     std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
+#[test]
+fn concurrent_rename_preserves_hard_link_open() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (test_path, _session) = init("concurrent_rename_preserves_hard_link_open");
+    let keep = test_path.join("keep");
+    let move1 = test_path.join("move1");
+    let move2 = test_path.join("move2");
+
+    write(&keep, "payload").unwrap();
+    std::fs::hard_link(&keep, &move1).unwrap();
+    assert_eq!(
+        std::fs::metadata(&keep).unwrap().ino(),
+        std::fs::metadata(&move1).unwrap().ino()
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let renamer = std::thread::spawn({
+        let stop = stop.clone();
+        let move1 = move1.clone();
+        let move2 = move2.clone();
+        move || {
+            let mut forward = true;
+            while !stop.load(Ordering::Relaxed) {
+                if forward {
+                    std::fs::rename(&move1, &move2).unwrap();
+                } else {
+                    std::fs::rename(&move2, &move1).unwrap();
+                }
+                forward = !forward;
+            }
+        }
+    });
+
+    for _ in 0..2000 {
+        let content = read_to_string(&keep).unwrap();
+        assert_eq!(content, "payload");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    renamer.join().unwrap();
+}
+
+#[test]
+fn forget_preserves_surviving_hard_link_file_handle() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct FileHandleBuf {
+        handle_bytes: u32,
+        handle_type: i32,
+        f_handle: [u8; 128],
+    }
+
+    fn fuse_file_handle(path: &std::path::Path) -> (i32, Vec<u8>) {
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut buf = FileHandleBuf {
+            handle_bytes: 128,
+            handle_type: 0,
+            f_handle: [0; 128],
+        };
+        let mut mnt_id: libc::c_int = 0;
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_name_to_handle_at,
+                libc::AT_FDCWD as libc::c_long,
+                cpath.as_ptr(),
+                &mut buf as *mut FileHandleBuf,
+                &mut mnt_id as *mut libc::c_int,
+                0 as libc::c_long,
+            )
+        };
+        assert_eq!(
+            ret,
+            0,
+            "name_to_handle_at({}) failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        (
+            buf.handle_type,
+            buf.f_handle[..buf.handle_bytes as usize].to_vec(),
+        )
+    }
+
+    let (test_path, _session) = init("forget_preserves_surviving_hard_link_file_handle");
+    let backend_dir: PathBuf = [
+        "/tmp/test_mnt_backend",
+        "forget_preserves_surviving_hard_link_file_handle",
+    ]
+    .iter()
+    .collect();
+    write(backend_dir.join("a"), "same-inode").unwrap();
+    std::fs::hard_link(backend_dir.join("a"), backend_dir.join("b")).unwrap();
+
+    let handle_a = fuse_file_handle(&test_path.join("a"));
+    unistd::unlink(&test_path.join("a")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let handle_b = fuse_file_handle(&test_path.join("b"));
+
+    assert_eq!(handle_a, handle_b);
+}
+
 // func RenameOpenDir(t *testing.T, mnt string) {
 // 	if err := os.Mkdir(mnt+"/dir1", 0755); err != nil {
 // 		t.Fatalf("Mkdir: %v", err)
