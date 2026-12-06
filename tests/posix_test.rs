@@ -631,6 +631,67 @@ fn append_unlink_write() {
     assert_eq!(&output, "hello world");
 }
 
+#[test]
+fn generation_recreate_links_and_special_files() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let (test_path, _session) = init("generation_recreate_links_and_special_files");
+
+    // Recreate same path across unlink cycles.
+    let target = test_path.join("recreated");
+    for round in 0..5 {
+        let payload = format!("round-{}", round);
+        write(&target, &payload).unwrap();
+        assert_eq!(read_to_string(&target).unwrap(), payload);
+        unistd::unlink(&target).unwrap();
+    }
+
+    // Hard links and rename keep inode identity consistent.
+    let original = test_path.join("original");
+    let alias = test_path.join("alias");
+    let renamed = test_path.join("renamed");
+    write(&original, "v1").unwrap();
+    let original_ino = std::fs::metadata(&original).unwrap().ino();
+    std::fs::hard_link(&original, &alias).unwrap();
+    assert_eq!(std::fs::metadata(&alias).unwrap().ino(), original_ino);
+    assert_eq!(std::fs::metadata(&alias).unwrap().nlink(), 2);
+    write(&alias, "v2").unwrap();
+    assert_eq!(read_to_string(&original).unwrap(), "v2");
+    std::fs::rename(&alias, &renamed).unwrap();
+    assert_eq!(std::fs::metadata(&renamed).unwrap().ino(), original_ino);
+    assert_eq!(read_to_string(&renamed).unwrap(), "v2");
+
+    // Valid and dangling symlinks.
+    let link = test_path.join("sym");
+    let dangling = test_path.join("dangling");
+    symlink(&renamed, &link).unwrap();
+    symlink(test_path.join("missing"), &dangling).unwrap();
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(std::fs::symlink_metadata(&dangling)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(read_to_string(&link).unwrap(), "v2");
+
+    // FIFO creation and lookup must not block.
+    let fifo = test_path.join("pipe");
+    unistd::mkfifo(&fifo, stat::Mode::from_bits_truncate(0o600)).unwrap();
+    assert!(std::fs::symlink_metadata(&fifo)
+        .unwrap()
+        .file_type()
+        .is_fifo());
+
+    // chmod 0000 file remains stat-able through FUSE without open() failing with EACCES.
+    let restricted = test_path.join("restricted");
+    write(&restricted, "hidden").unwrap();
+    std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(std::fs::metadata(&restricted).unwrap().len(), 6);
+    std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 // func RenameOpenDir(t *testing.T, mnt string) {
 // 	if err := os.Mkdir(mnt+"/dir1", 0755); err != nil {
 // 		t.Fatalf("Mkdir: %v", err)
