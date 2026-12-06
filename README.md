@@ -31,7 +31,7 @@ sudo apt-get install -y build-essential fuse3
 cargo build --locked --release
 ```
 
-The binary is `target/release/toda`. [.cargo/config.toml](.cargo/config.toml) sets `-C relro-level=full` so shared-library symbols are resolved at startup, before toda changes mounts.
+The binary is `target/release/toda`. The pinned Rust toolchain enables full RELRO by default on Linux x86-64, so the dynamic linker resolves shared-library symbols at startup, before toda changes mounts.
 
 To build with Docker and copy the binary to `./toda`, run:
 
@@ -143,7 +143,7 @@ Tests use its [pending-request counter](https://www.kernel.org/doc/html/latest/f
 Run the full suite serially, as CI does on native x86-64 and AArch64 runners:
 
 ```sh
-cargo test --locked --verbose -- --test-threads=1
+cargo test --locked -- --test-threads=1
 ```
 
 The POSIX tests cover filesystem operations, including access through open files after deletion or replacement by rename. The suite does not cover the full CLI injection and recovery flow.
