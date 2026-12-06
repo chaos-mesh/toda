@@ -1228,6 +1228,7 @@ impl AsyncFileSystemImpl for HookFs {
         out_size: u32,
     ) -> Result<Ioctl> {
         trace!("ioctl");
+        let (buf_len, reply_len) = validate_ioctl(flags, cmd, in_data.len(), out_size)?;
         let (fd, path) = if flags.contains(IoctlFlags::FUSE_IOCTL_DIR) {
             let opened_dirs = self.opened_dirs.read().await;
             let dir = opened_dirs.get(fh as usize)?;
@@ -1243,7 +1244,6 @@ impl AsyncFileSystemImpl for HookFs {
         };
         inject!(self, IOCTL, &path);
 
-        let (buf_len, reply_len) = validate_ioctl(flags, cmd, in_data.len(), out_size)?;
         let (ret, out_data) = async_ioctl(fd, cmd, in_data, reply_len, buf_len).await?;
 
         let mut reply = Ioctl::new(ret, out_data);
@@ -2246,15 +2246,66 @@ mod tests {
             .await,
             Err(Error::Sys(Errno::EIO))
         ));
+        assert!(matches!(
+            fs.ioctl(
+                file_ino,
+                file_fh,
+                IoctlFlags::empty(),
+                libc::TCGETS as u32,
+                Vec::new(),
+                0
+            )
+            .await,
+            Err(Error::Sys(Errno::ENOTTY))
+        ));
+        assert!(matches!(
+            fs.ioctl(
+                file_ino,
+                file_fh,
+                IoctlFlags::empty(),
+                0x4008_6602, // FS_IOC_SETFLAGS
+                vec![0u8; 4],
+                0
+            )
+            .await,
+            Err(Error::Sys(Errno::ENOTTY))
+        ));
+        assert!(matches!(
+            fs.ioctl(
+                file_ino,
+                file_fh,
+                IoctlFlags::empty(),
+                FS_IOC_GETFLAGS,
+                Vec::new(),
+                2
+            )
+            .await,
+            Err(Error::Sys(Errno::EINVAL))
+        ));
 
         *fs.injector.write().await = MultiInjector::build(
             serde_json::from_value(serde_json::json!([{
-                "type": "latency", "path": visible_file, "methods": ["IOCTL"],
+                "type": "latency", "path": visible_file, "methods": [],
                 "percent": 100, "latency": "10s"
             }]))
             .unwrap(),
         )
         .unwrap();
+        let unsupported = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fs.ioctl(
+                file_ino,
+                file_fh,
+                IoctlFlags::empty(),
+                libc::TCGETS as u32,
+                Vec::new(),
+                0,
+            ),
+        )
+        .await
+        .expect("unsupported ioctl should not be delayed by latency rules");
+        assert!(matches!(unsupported, Err(Error::Sys(Errno::ENOTTY))));
+
         let fs = std::sync::Arc::new(fs);
         let delayed_fs = fs.clone();
         let request = tokio::spawn(async move {

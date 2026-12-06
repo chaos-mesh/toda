@@ -267,6 +267,58 @@ fn ioctl_fault_injection() {
     );
     assert_eq!(nix::errno::Errno::last(), nix::errno::Errno::EIO);
 
+    const FS_IOC_GETVERSION: libc::Ioctl = 0x8008_7601;
+    const FS_IOC_SETFSLABEL: libc::Ioctl = 0x4100_9432;
+    const FS_IOC_GETFSMAP: libc::Ioctl = 0xc0c0_583b;
+    let rules = serde_json::from_value(serde_json::json!([{
+        "type": "fault",
+        "path": file_visible,
+        "methods": [],
+        "percent": 100,
+        "faults": [{"errno": libc::EIO, "weight": 1}]
+    }]))
+    .unwrap();
+    assert_eq!(rpc.update(rules).unwrap(), "ok");
+
+    assert_eq!(
+        unsafe { libc::ioctl(mounted_file.as_raw_fd(), FS_IOC_GETVERSION, &mut flags) },
+        -1
+    );
+    assert_eq!(nix::errno::Errno::last(), nix::errno::Errno::EIO);
+
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::ioctl(mounted_file.as_raw_fd(), libc::TCGETS, &mut termios) },
+        -1
+    );
+    assert_eq!(nix::errno::Errno::last(), nix::errno::Errno::ENOTTY);
+
+    let mut label = [0u8; 256];
+    assert_eq!(
+        unsafe {
+            libc::ioctl(
+                mounted_file.as_raw_fd(),
+                FS_IOC_SETFSLABEL,
+                label.as_mut_ptr(),
+            )
+        },
+        -1
+    );
+    assert_eq!(nix::errno::Errno::last(), nix::errno::Errno::ENOTTY);
+
+    let mut fsmap = [0u8; 192];
+    assert_eq!(
+        unsafe {
+            libc::ioctl(
+                mounted_file.as_raw_fd(),
+                FS_IOC_GETFSMAP,
+                fsmap.as_mut_ptr(),
+            )
+        },
+        -1
+    );
+    assert_eq!(nix::errno::Errno::last(), nix::errno::Errno::ENOTTY);
+
     assert_eq!(rpc.update(Vec::new()).unwrap(), "ok");
 
     for (mounted, backing) in [(&mounted_file, &backing_file), (&mounted_dir, &backing_dir)] {

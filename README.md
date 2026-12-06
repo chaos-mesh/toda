@@ -193,6 +193,7 @@ See [AGENTS.md](AGENTS.md) for the module map, change guidelines, and verificati
 - Kernel caching affects injection. A successful read can remain cached, so subsequent reads might not reach FUSE. Attribute caching can preserve a result from an earlier lookup. Setting `percent` to 100 avoids probabilistic selection differences when an operation reaches FUSE, but does not force cache misses.
 - An optional mode to bypass the content cache is deferred. See [TODO.md](TODO.md) for the proposal and its limits.
 - Paths near 4096 bytes are not supported.
+- `ioctl` forwarding only allows fixed-size read-only commands (`FS_IOC_GETFLAGS`, `FS_IOC_GETVERSION`, `FS_IOC_FSGETXATTR`, and `FS_IOC_GETFSLABEL`) and returns `ENOTTY` for other commands without applying injection rules.
 
 ## License
 
