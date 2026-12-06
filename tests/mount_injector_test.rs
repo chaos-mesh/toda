@@ -411,6 +411,135 @@ fn verify_submount_inode_isolation(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Linux CAP_SYS_ADMIN, unshare, and /dev/fuse in a disposable environment"]
+fn overlayfs_xino_off_readdir_matches_stat_inode() -> Result<()> {
+    in_mount_namespace(
+        "overlayfs_xino_off_readdir_matches_stat_inode",
+        verify_overlayfs_xino_off_readdir_matches_stat,
+    )
+}
+
+fn verify_overlayfs_xino_off_readdir_matches_stat(root: &Path) -> Result<()> {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::os::unix::fs::DirEntryExt;
+
+    let lower_fs = root.join("lower_fs");
+    let upper_fs = root.join("upper_fs");
+    let target = root.join("target");
+    for dir in [&lower_fs, &upper_fs, &target] {
+        fs::create_dir(dir)?;
+    }
+    for dir in [&lower_fs, &upper_fs] {
+        mount::<str, _, str, str>(Some("tmpfs"), dir, Some("tmpfs"), MsFlags::empty(), None)
+            .with_context(|| format!("mount tmpfs on {}", dir.display()))?;
+    }
+
+    let lower = lower_fs.join("lower");
+    let upper = upper_fs.join("upper");
+    let work = upper_fs.join("work");
+    for dir in [&lower, &upper, &work] {
+        fs::create_dir(dir)?;
+    }
+    fs::write(lower.join("lower.txt"), b"from-lower")?;
+    fs::create_dir(lower.join("subdir"))?;
+    fs::write(lower.join("subdir/nested.txt"), b"from-nested")?;
+    fs::write(upper.join("upper.txt"), b"from-upper")?;
+
+    let opts = format!(
+        "lowerdir={},upperdir={},workdir={},xino=off",
+        lower.display(),
+        upper.display(),
+        work.display()
+    );
+    mount::<str, _, str, str>(
+        Some("overlay"),
+        &target,
+        Some("overlay"),
+        MsFlags::empty(),
+        Some(opts.as_str()),
+    )
+    .context("mount overlayfs with xino=off across distinct filesystems")?;
+
+    let overlay_dev = fs::metadata(&target)?.dev();
+    let lower_file_dev = fs::metadata(target.join("lower.txt"))?.dev();
+    let upper_file_dev = fs::metadata(target.join("upper.txt"))?.dev();
+    assert_ne!(overlay_dev, lower_file_dev);
+    assert_ne!(overlay_dev, upper_file_dev);
+    assert_eq!(fs::metadata(target.join("subdir"))?.dev(), overlay_dev);
+
+    let original_mount_id = mount_at(&target)?.expect("overlay is mounted").mnt_id;
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_toda"))
+            .arg("--path")
+            .arg(&target)
+            .arg("--mount-only")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let get_status = json!({"jsonrpc": "2.0", "method": "get_status", "params": [""], "id": 1});
+    writeln!(child.0.stdin.as_mut().unwrap(), "{}", get_status)?;
+    let mut response = String::new();
+    BufReader::new(child.0.stdout.as_mut().unwrap()).read_line(&mut response)?;
+    let response: Value = serde_json::from_str(&response)?;
+    assert_eq!(response["result"], "ok", "get_status returned {}", response);
+
+    // First readdir before any LOOKUP/stat on entries must match subsequent stat st_ino.
+    let first_root: HashMap<OsString, u64> = fs::read_dir(&target)?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+    let first_subdir: HashMap<OsString, u64> = fs::read_dir(target.join("subdir"))?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+
+    for name in ["lower.txt", "upper.txt", "subdir"] {
+        let stat_ino = fs::metadata(target.join(name))?.ino();
+        assert_eq!(
+            first_root.get(&OsString::from(name)).copied(),
+            Some(stat_ino),
+            "readdir d_ino and stat st_ino diverged for {}",
+            name
+        );
+    }
+    let nested_stat_ino = fs::metadata(target.join("subdir/nested.txt"))?.ino();
+    assert_eq!(
+        first_subdir.get(&OsString::from("nested.txt")).copied(),
+        Some(nested_stat_ino),
+        "readdir d_ino and stat st_ino diverged for subdir/nested.txt"
+    );
+
+    // Second readdir after stat must remain identical, and file contents must remain readable.
+    let second_root: HashMap<OsString, u64> = fs::read_dir(&target)?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+    let second_subdir: HashMap<OsString, u64> = fs::read_dir(target.join("subdir"))?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(second_root, first_root);
+    assert_eq!(second_subdir, first_subdir);
+    assert_eq!(fs::read(target.join("lower.txt"))?, b"from-lower");
+    assert_eq!(fs::read(target.join("upper.txt"))?, b"from-upper");
+    assert_eq!(fs::read(target.join("subdir/nested.txt"))?, b"from-nested");
+
+    kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            assert!(status.success(), "toda exited with {}", status);
+            break;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "toda did not exit after SIGTERM");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        mount_at(&target)?.map(|m| m.mnt_id),
+        Some(original_mount_id)
+    );
+    Ok(())
+}
+
 struct KillOnDrop(Child);
 
 impl Drop for KillOnDrop {

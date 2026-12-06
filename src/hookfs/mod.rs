@@ -1937,8 +1937,10 @@ impl AsyncFileSystemImpl for HookFs {
         trace!("readdir");
         inject_with_dir_fh!(self, READDIR, fh);
 
+        const READDIR_STAT_BATCH: usize = 128;
+
         let offset = offset as usize;
-        let (dir_backing_dev, dir_parent_backing, entries) = {
+        let (dir_fd, dir_backing_dev, dir_parent_backing, mut entries) = {
             let mut opened_dirs = self.opened_dirs.write().await;
             let dir = opened_dirs.get_mut(fh as usize)?;
             let backing_dev = dir.backing_dev;
@@ -1949,6 +1951,7 @@ impl AsyncFileSystemImpl for HookFs {
                 trace!("empty reply");
                 return Ok(());
             }
+            let dir_fd = Arc::new(nix::unistd::dup(dir.as_fd())?);
             let mut entries = Vec::with_capacity(all_entries.len() - offset);
             for (index, entry) in all_entries.into_iter().enumerate().skip(offset) {
                 let entry = entry?;
@@ -1956,42 +1959,80 @@ impl AsyncFileSystemImpl for HookFs {
                 let file_type = convert_filetype(entry.file_type().ok_or(Error::UnknownFileType)?);
                 entries.push((entry.ino(), (index + 1) as u64, file_type, name));
             }
-            (backing_dev, parent_backing, entries)
+            (dir_fd, backing_dev, parent_backing, entries)
         };
 
-        let resolved_inos: Vec<u64> = {
-            let inode_map = self.inode_map.read().await;
-            entries
-                .iter()
-                .map(|(entry_ino, _, _, name)| {
-                    if name == OsStr::new(".") {
-                        if ino == FUSE_ROOT_ID {
-                            *entry_ino
-                        } else {
-                            ino
-                        }
-                    } else if name == OsStr::new("..") {
-                        if ino == FUSE_ROOT_ID {
-                            *entry_ino
-                        } else if let Some((parent_dev, parent_ino)) = dir_parent_backing {
-                            inode_map.resolve_readdir_ino(parent_dev, parent_ino)
-                        } else {
-                            *entry_ino
-                        }
-                    } else {
-                        inode_map.resolve_readdir_ino(dir_backing_dev, *entry_ino)
-                    }
-                })
-                .collect()
-        };
-
-        for ((_, next_offset, file_type, name), fuse_ino) in entries.into_iter().zip(resolved_inos)
-        {
-            if !reply.add(INodeNo(fuse_ino), next_offset, file_type, &name) {
-                trace!("add file {:?}", name);
-            } else {
-                trace!("buffer is full");
+        let mut drained = entries.drain(..);
+        'batches: loop {
+            let batch: Vec<_> = drained.by_ref().take(READDIR_STAT_BATCH).collect();
+            if batch.is_empty() {
                 break;
+            }
+            let dir_fd_clone = dir_fd.clone();
+            let batch = spawn_blocking(move || {
+                batch
+                    .into_iter()
+                    .map(|(entry_ino, next_offset, file_type, name)| {
+                        let (entry_dev, resolved_backing_ino) =
+                            if name == OsStr::new(".") || name == OsStr::new("..") {
+                                (dir_backing_dev, entry_ino)
+                            } else {
+                                stat::fstatat(
+                                    &*dir_fd_clone,
+                                    name.as_os_str(),
+                                    AtFlags::AT_SYMLINK_NOFOLLOW,
+                                )
+                                .ok()
+                                .map(|st| (st.st_dev, st.st_ino))
+                                .unwrap_or((dir_backing_dev, entry_ino))
+                            };
+                        (
+                            entry_dev,
+                            resolved_backing_ino,
+                            next_offset,
+                            file_type,
+                            name,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await?;
+
+            let resolved_inos: Vec<u64> = {
+                let inode_map = self.inode_map.read().await;
+                batch
+                    .iter()
+                    .map(|(entry_dev, entry_ino, _, _, name)| {
+                        if name == OsStr::new(".") {
+                            if ino == FUSE_ROOT_ID {
+                                *entry_ino
+                            } else {
+                                ino
+                            }
+                        } else if name == OsStr::new("..") {
+                            if ino == FUSE_ROOT_ID {
+                                *entry_ino
+                            } else if let Some((parent_dev, parent_ino)) = dir_parent_backing {
+                                inode_map.resolve_readdir_ino(parent_dev, parent_ino)
+                            } else {
+                                *entry_ino
+                            }
+                        } else {
+                            inode_map.resolve_readdir_ino(*entry_dev, *entry_ino)
+                        }
+                    })
+                    .collect()
+            };
+
+            for ((_, _, next_offset, file_type, name), fuse_ino) in
+                batch.into_iter().zip(resolved_inos)
+            {
+                if !reply.add(INodeNo(fuse_ino), next_offset, file_type, &name) {
+                    trace!("add file {:?}", name);
+                } else {
+                    trace!("buffer is full");
+                    break 'batches;
+                }
             }
         }
 
