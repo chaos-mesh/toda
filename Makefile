@@ -7,13 +7,10 @@ endif
 endif
 
 example-image: image
-	docker build --platform linux/$(ARCH) -t io-example ./example
+	docker build --platform linux/$(ARCH) -t io-example ./examples/workload
 
-volume:
-	docker volume create io-example
-
-example: example-image volume
-	docker run --platform linux/$(ARCH) --privileged --ulimit nofile=5000:5000 -v io-example:/var/run/test -v /tmp:/tmp -it io-example /main-app
+example: example-image
+	docker run --platform linux/$(ARCH) --rm --name toda-example --privileged --tmpfs /mnt/toda-example -it io-example
 
 debug:
 	cargo build --locked

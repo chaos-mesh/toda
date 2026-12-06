@@ -1,0 +1,9 @@
+[
+  {
+    "type": "fault",
+    "path": "/mnt/toda-example/io.txt",
+    "methods": ["OPEN"],
+    "percent": 100,
+    "faults": [{"errno": 5, "weight": 1}]
+  }
+]

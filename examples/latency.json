@@ -1,0 +1,9 @@
+[
+  {
+    "type": "latency",
+    "path": "/mnt/toda-example/io.txt",
+    "methods": ["OPEN"],
+    "percent": 100,
+    "latency": "250ms"
+  }
+]

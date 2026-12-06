@@ -2,4 +2,4 @@ target
 toda
 .git
 Dockerfile
-example
+examples/workload
