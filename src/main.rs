@@ -81,6 +81,7 @@ trait LifecycleBackend {
 
 struct SystemBackend {
     option: Options,
+    mount_path: PathBuf,
     mount: Option<MountInjectionGuard>,
     references: Option<UnionReplacer>,
 }
@@ -88,6 +89,7 @@ struct SystemBackend {
 impl SystemBackend {
     fn new(option: Options) -> Self {
         Self {
+            mount_path: option.path.clone(),
             option,
             mount: None,
             references: None,
@@ -101,10 +103,10 @@ impl SystemBackend {
 
 impl LifecycleBackend for SystemBackend {
     fn prepare_setup(&mut self) -> Result<()> {
-        self.option.path = self.option.path.canonicalize()?;
+        self.mount_path = self.option.path.canonicalize()?;
         if !self.option.mount_only {
             let references = self.references.insert(UnionReplacer::default());
-            references.prepare(&self.option.path, &self.option.path)?;
+            references.prepare(&self.mount_path, &self.mount_path)?;
         }
         Ok(())
     }
@@ -114,8 +116,8 @@ impl LifecycleBackend for SystemBackend {
             info!(%error, "could not create /dev/fuse node");
         }
         let mut injection =
-            MountInjector::create_injection(&self.option.path, Vec::<InjectorConfig>::new())?;
-        match injection.mount() {
+            MountInjector::create_injection(&self.mount_path, Vec::<InjectorConfig>::new())?;
+        match injection.mount_with_filter_path(&self.option.path) {
             Ok(guard) => {
                 self.mount = Some(guard);
                 Ok(())
@@ -169,9 +171,9 @@ impl LifecycleBackend for SystemBackend {
 
     fn prepare_recovery(&mut self) -> Result<()> {
         if !self.option.mount_only {
-            let (_, backing) = encode_path(&self.option.path)?;
+            let (_, backing) = encode_path(&self.mount_path)?;
             let references = self.references.insert(UnionReplacer::default());
-            references.prepare(&self.option.path, backing)?;
+            references.prepare(&self.mount_path, backing)?;
         }
         Ok(())
     }

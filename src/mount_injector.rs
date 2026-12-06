@@ -9,6 +9,7 @@ use retry::{retry, OperationResult};
 use tracing::{info, warn};
 
 use crate::injector::{InjectorConfig, MultiInjector};
+use crate::utils::encode_path;
 use crate::{hookfs, mount};
 
 pub struct MountInjector {
@@ -93,21 +94,7 @@ impl MountInjector {
         path: P,
         injector_config: Vec<InjectorConfig>,
     ) -> Result<MountInjector> {
-        let original_path: PathBuf = path.as_ref().to_owned();
-
-        let mut base_path: PathBuf = path.as_ref().to_owned();
-        if !base_path.pop() {
-            return Err(anyhow!("path is the root"));
-        }
-
-        let mut new_path: PathBuf = base_path;
-        let original_filename = original_path
-            .file_name()
-            .ok_or(anyhow!("the path terminates in `..` or `/`"))?
-            .to_str()
-            .ok_or(anyhow!("path with non-UTF-8 character"))?;
-        let new_filename = format!("__chaosfs__{}__", original_filename);
-        new_path.push(new_filename.as_str());
+        let (original_path, new_path) = encode_path(path)?;
 
         Ok(MountInjector {
             original_path,
@@ -123,6 +110,11 @@ impl MountInjector {
 
     // This method should be called in host namespace
     pub fn mount(&mut self) -> Result<MountInjectionGuard> {
+        self.mount_with_filter_path(&self.original_path.clone())
+    }
+
+    /// Mount using `filter_path` as the base path seen by injection rules.
+    pub fn mount_with_filter_path(&mut self, filter_path: &Path) -> Result<MountInjectionGuard> {
         let injectors = MultiInjector::build(self.injector_config.clone())?;
         let original_path = self.original_path.clone();
         let new_path = self.new_path.clone();
@@ -136,11 +128,7 @@ impl MountInjector {
             return Err(anyhow!("inject on a root mount"));
         }
 
-        let hookfs = Arc::new(hookfs::HookFs::new(
-            &self.original_path,
-            &self.new_path,
-            injectors,
-        ));
+        let hookfs = Arc::new(hookfs::HookFs::new(filter_path, &self.new_path, injectors));
 
         self.pending_recovery = Some(MountInjectionGuard {
             original_path: self.original_path.clone(),
