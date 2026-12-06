@@ -233,7 +233,7 @@ struct EntryRegistration {
 struct EntryMeta {
     backing_dev: u64,
     backing_ino: u64,
-    raw_nlink: u64,
+    raw_nlink: libc::nlink_t,
     identity: BackingIdentity,
 }
 
