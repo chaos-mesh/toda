@@ -295,17 +295,10 @@ fn ioctl_get_version(fd: RawFd) -> std::result::Result<u32, Errno> {
     Ok(version as u32)
 }
 
-pub(crate) fn derive_generation_from_handle(handle: &OpaqueFileHandle) -> u32 {
+fn fnv1a_nonzero_u32(bytes: impl Iterator<Item = u8>) -> u32 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let prime: u64 = 0x0000_0100_0000_01b3;
-    for byte in handle
-        .handle_type
-        .to_le_bytes()
-        .iter()
-        .copied()
-        .chain((handle.bytes.len() as u32).to_le_bytes().iter().copied())
-        .chain(handle.bytes.iter().copied())
-    {
+    for byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(prime);
     }
@@ -320,6 +313,28 @@ pub(crate) fn derive_generation_from_handle(handle: &OpaqueFileHandle) -> u32 {
     } else {
         folded
     }
+}
+
+pub(crate) fn derive_generation_from_handle(handle: &OpaqueFileHandle) -> u32 {
+    fnv1a_nonzero_u32(
+        handle
+            .handle_type
+            .to_le_bytes()
+            .iter()
+            .copied()
+            .chain((handle.bytes.len() as u32).to_le_bytes().iter().copied())
+            .chain(handle.bytes.iter().copied()),
+    )
+}
+
+pub(crate) fn derive_fallback_base_generation(backing_dev: u64, backing_ino: u64) -> u32 {
+    fnv1a_nonzero_u32(
+        backing_dev
+            .to_le_bytes()
+            .iter()
+            .copied()
+            .chain(backing_ino.to_le_bytes().iter().copied()),
+    )
 }
 
 #[cfg(test)]
@@ -372,6 +387,12 @@ mod tests {
         assert_eq!(g1, derive_generation_from_handle(&h1));
         assert_ne!(g1, derive_generation_from_handle(&h2));
         assert_ne!(g1, derive_generation_from_handle(&h3));
+
+        let b1 = derive_fallback_base_generation(10, 42);
+        assert_ne!(b1, 0);
+        assert_eq!(b1, derive_fallback_base_generation(10, 42));
+        assert_ne!(b1, derive_fallback_base_generation(11, 42));
+        assert_ne!(b1, derive_fallback_base_generation(10, 43));
     }
 
     #[test]

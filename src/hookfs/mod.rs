@@ -5,7 +5,7 @@ mod reply;
 pub mod runtime;
 mod utils;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -168,7 +168,7 @@ type BackingKey = (u64, u64);
 
 const VIRTUAL_INO_BASE: u64 = (1u64 << 63) + 1;
 const MAX_RETAINED_VIRTUAL_IDS: usize = 65_536;
-const MAX_FALLBACK_GENERATIONS: usize = 4_096;
+const MAX_RETIRED_FALLBACK_GENERATIONS: usize = 65_536;
 
 #[derive(Debug)]
 struct Node {
@@ -242,16 +242,22 @@ struct OpenTarget {
     kind: FileType,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FallbackGenerationState {
+    generation: u32,
+    retired: bool,
+}
+
 #[derive(Debug)]
 struct InodeMap {
     nodes: HashMap<u64, Node>,
     backing_to_fuse: HashMap<BackingKey, u64>,
     virtual_nodeids: HashMap<BackingKey, u64>,
-    fallback_generations: HashMap<BackingKey, (u64, FileType)>,
+    fallback_generations: HashMap<BackingKey, FallbackGenerationState>,
+    fallback_generation_order: VecDeque<BackingKey>,
     primary_dev: Option<u64>,
     root_backing: Option<BackingKey>,
     next_virtual_ino: u64,
-    next_generation: u32,
 }
 
 impl InodeMap {
@@ -280,30 +286,15 @@ impl InodeMap {
             backing_to_fuse: HashMap::new(),
             virtual_nodeids: HashMap::new(),
             fallback_generations: HashMap::new(),
+            fallback_generation_order: VecDeque::new(),
             primary_dev,
             root_backing,
             next_virtual_ino: VIRTUAL_INO_BASE,
-            next_generation: 1,
         }
     }
 
     fn primary_dev(&self) -> Option<u64> {
         self.primary_dev
-    }
-
-    fn allocate_generation(&mut self, avoid: Option<u64>) -> u64 {
-        loop {
-            let gen = self.next_generation;
-            self.next_generation = if self.next_generation == u32::MAX {
-                1
-            } else {
-                self.next_generation + 1
-            };
-            let gen = u64::from(gen);
-            if Some(gen) != avoid {
-                return gen;
-            }
-        }
     }
 
     fn allocate_virtual_ino(&mut self) -> u64 {
@@ -335,11 +326,25 @@ impl InodeMap {
         }
     }
 
+    fn record_fallback_state(&mut self, key: BackingKey, state: FallbackGenerationState) {
+        if let Some(existing) = self.fallback_generations.get_mut(&key) {
+            *existing = state;
+            return;
+        }
+        while self.fallback_generations.len() >= MAX_RETIRED_FALLBACK_GENERATIONS {
+            let Some(oldest) = self.fallback_generation_order.pop_front() else {
+                break;
+            };
+            self.fallback_generations.remove(&oldest);
+        }
+        self.fallback_generations.insert(key, state);
+        self.fallback_generation_order.push_back(key);
+    }
+
     fn derive_generation(
         &mut self,
         identity: &BackingIdentity,
         key: BackingKey,
-        kind: FileType,
         exclusive_create: bool,
         avoid: Option<u64>,
     ) -> u64 {
@@ -348,16 +353,47 @@ impl InodeMap {
                 Self::avoid_collision(generation::derive_generation_from_handle(handle), avoid)
             }
             BackingIdentity::IoctlVersion(version) => Self::avoid_collision(*version, avoid),
-            BackingIdentity::None => {
-                if !exclusive_create {
-                    if let Some(&(saved_gen, saved_kind)) = self.fallback_generations.get(&key) {
-                        if saved_kind == kind && Some(saved_gen) != avoid {
-                            return saved_gen;
-                        }
+            BackingIdentity::None => match self.fallback_generations.get(&key).copied() {
+                None => {
+                    let base = generation::derive_fallback_base_generation(key.0, key.1);
+                    if avoid.is_none() {
+                        u64::from(base)
+                    } else {
+                        let next = Self::avoid_collision(base, avoid);
+                        self.record_fallback_state(
+                            key,
+                            FallbackGenerationState {
+                                generation: next as u32,
+                                retired: false,
+                            },
+                        );
+                        next
                     }
                 }
-                self.allocate_generation(avoid)
-            }
+                Some(state) => {
+                    if state.retired
+                        || exclusive_create
+                        || Some(u64::from(state.generation)) == avoid
+                    {
+                        let candidate = if state.generation == u32::MAX {
+                            1
+                        } else {
+                            state.generation + 1
+                        };
+                        let next = Self::avoid_collision(candidate, avoid);
+                        self.record_fallback_state(
+                            key,
+                            FallbackGenerationState {
+                                generation: next as u32,
+                                retired: false,
+                            },
+                        );
+                        next
+                    } else {
+                        u64::from(state.generation)
+                    }
+                }
+            },
         }
     }
 
@@ -433,14 +469,6 @@ impl InodeMap {
         vid
     }
 
-    fn lookup_fuse_ino_for_backing(&self, backing_dev: u64, backing_ino: u64) -> Option<u64> {
-        let key = (backing_dev, backing_ino);
-        self.backing_to_fuse
-            .get(&key)
-            .copied()
-            .or_else(|| self.virtual_nodeids.get(&key).copied())
-    }
-
     fn get_path(&self, inode: u64) -> Result<&Path> {
         self.nodes
             .get(&inode)
@@ -477,9 +505,30 @@ impl InodeMap {
             .unwrap_or_default()
     }
 
-    fn remove_fallback_generation(&mut self, backing_dev: u64, backing_ino: u64) {
-        self.fallback_generations
-            .remove(&(backing_dev, backing_ino));
+    fn retire_fallback_generation(
+        &mut self,
+        backing_dev: u64,
+        backing_ino: u64,
+        current_gen: Option<u64>,
+    ) {
+        if backing_ino == 0 {
+            return;
+        }
+        let key = (backing_dev, backing_ino);
+        let last_gen = current_gen
+            .filter(|&g| g != 0)
+            .map(|g| g as u32)
+            .or_else(|| self.fallback_generations.get(&key).map(|s| s.generation))
+            .unwrap_or_else(|| {
+                generation::derive_fallback_base_generation(backing_dev, backing_ino)
+            });
+        self.record_fallback_state(
+            key,
+            FallbackGenerationState {
+                generation: last_gen,
+                retired: true,
+            },
+        );
     }
 
     fn register_entry(&mut self, entry: EntryRegistration) -> (u64, u64) {
@@ -489,9 +538,6 @@ impl InodeMap {
             entry.overridden_ino,
         );
         let backing_key = (entry.backing_dev, entry.backing_ino);
-        if entry.exclusive_create {
-            self.fallback_generations.remove(&backing_key);
-        }
 
         let reuse_old_gen = match self.nodes.get(&fuse_ino) {
             Some(node) => {
@@ -520,7 +566,6 @@ impl InodeMap {
                 let generation = self.derive_generation(
                     &entry.identity,
                     backing_key,
-                    entry.kind,
                     entry.exclusive_create,
                     None,
                 );
@@ -548,11 +593,9 @@ impl InodeMap {
             if old_key != backing_key && self.backing_to_fuse.get(&old_key) == Some(&fuse_ino) {
                 self.backing_to_fuse.remove(&old_key);
             }
-            self.fallback_generations.remove(&backing_key);
             let new_gen = self.derive_generation(
                 &entry.identity,
                 backing_key,
-                entry.kind,
                 entry.exclusive_create,
                 Some(old_gen),
             );
@@ -609,28 +652,28 @@ impl InodeMap {
                 if self.backing_to_fuse.get(&key) == Some(&inode) {
                     self.backing_to_fuse.remove(&key);
                 }
-                if matches!(node.identity, BackingIdentity::None)
-                    && !node.unlinked
-                    && node.backing_ino != 0
-                {
-                    if self.fallback_generations.len() >= MAX_FALLBACK_GENERATIONS {
-                        self.fallback_generations.clear();
-                    }
-                    self.fallback_generations
-                        .insert(key, (node.generation, node.kind));
-                }
             }
         }
     }
 
     fn mark_path_removed<P: AsRef<Path>>(&mut self, inode: u64, path: P, unlinked: bool) {
-        if let Some(node) = self.nodes.get_mut(&inode) {
+        let retired = if let Some(node) = self.nodes.get_mut(&inode) {
             node.remove(path.as_ref());
             if unlinked {
                 node.unlinked = true;
-                self.fallback_generations
-                    .remove(&(node.backing_dev, node.backing_ino));
+                matches!(node.identity, BackingIdentity::None).then_some((
+                    node.backing_dev,
+                    node.backing_ino,
+                    node.generation,
+                ))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some((backing_dev, backing_ino, generation)) = retired {
+            self.retire_fallback_generation(backing_dev, backing_ino, Some(generation));
         }
     }
 
@@ -657,7 +700,7 @@ impl InodeMap {
                 node.identity = identity;
             }
         } else {
-            let generation = self.derive_generation(&identity, key, kind, false, None);
+            let generation = self.derive_generation(&identity, key, false, None);
             self.nodes.insert(
                 inode,
                 Node {
@@ -1243,14 +1286,13 @@ impl AsyncFileSystemImpl for HookFs {
         async_unlink(&path).await?;
 
         let mut inode_map = self.inode_map.write().await;
-        if last_link {
-            inode_map.remove_fallback_generation(raw_stat.st_dev, raw_stat.st_ino);
-        }
         if let Some(target_ino) =
             inode_map.resolve_existing_fuse_ino(raw_stat.st_dev, raw_stat.st_ino, overridden_ino)
         {
             trace!("remove {:x} from inode_map", target_ino);
             inode_map.mark_path_removed(target_ino, &path, last_link);
+        } else if last_link {
+            inode_map.retire_fallback_generation(raw_stat.st_dev, raw_stat.st_ino, None);
         }
 
         Ok(())
@@ -1279,12 +1321,13 @@ impl AsyncFileSystemImpl for HookFs {
         async_rmdir(cpath).await?;
 
         let mut inode_map = self.inode_map.write().await;
-        inode_map.remove_fallback_generation(raw_stat.st_dev, raw_stat.st_ino);
         if let Some(target_ino) =
             inode_map.resolve_existing_fuse_ino(raw_stat.st_dev, raw_stat.st_ino, overridden_ino)
         {
             trace!("remove {:x} from inode_map", target_ino);
             inode_map.mark_path_removed(target_ino, &path, true);
+        } else {
+            inode_map.retire_fallback_generation(raw_stat.st_dev, raw_stat.st_ino, None);
         }
 
         Ok(())
@@ -1398,15 +1441,14 @@ impl AsyncFileSystemImpl for HookFs {
                 )
             });
         if let Some((rep_dev, rep_ino, rep_override, last_link)) = replaced {
-            if last_link && (rep_dev, rep_ino) != (meta.backing_dev, meta.backing_ino) {
-                inode_map.remove_fallback_generation(rep_dev, rep_ino);
-            }
             if let Some(replaced_fuse_ino) =
                 inode_map.resolve_existing_fuse_ino(rep_dev, rep_ino, rep_override)
             {
                 if replaced_fuse_ino != moved_ino {
                     inode_map.mark_path_removed(replaced_fuse_ino, &new_path, last_link);
                 }
+            } else if last_link && (rep_dev, rep_ino) != (meta.backing_dev, meta.backing_ino) {
+                inode_map.retire_fallback_generation(rep_dev, rep_ino, None);
             }
         }
         if overridden_ino.is_none() {
@@ -1757,20 +1799,23 @@ impl AsyncFileSystemImpl for HookFs {
             (backing_dev, entries)
         };
 
-        let resolved_inos: Vec<u64> = {
-            let inode_map = self.inode_map.read().await;
-            let is_submount = inode_map.primary_dev() != Some(dir_backing_dev);
+        let is_submount = self.inode_map.read().await.primary_dev() != Some(dir_backing_dev);
+        let resolved_inos: Vec<u64> = if is_submount {
+            let mut inode_map = self.inode_map.write().await;
             entries
                 .iter()
                 .map(|(entry_ino, _, _, name)| {
-                    if is_submount && name != OsStr::new("..") {
-                        inode_map
-                            .lookup_fuse_ino_for_backing(dir_backing_dev, *entry_ino)
-                            .unwrap_or(*entry_ino)
-                    } else {
+                    if name == OsStr::new("..") {
                         *entry_ino
+                    } else {
+                        inode_map.resolve_or_assign_fuse_ino(dir_backing_dev, *entry_ino, None)
                     }
                 })
+                .collect()
+        } else {
+            entries
+                .iter()
+                .map(|(entry_ino, _, _, _)| *entry_ino)
                 .collect()
         };
 
@@ -2964,13 +3009,19 @@ mod tests {
 
     #[test]
     fn inode_map_allocates_nonzero_u32_generations_and_wraps() {
-        let mut map = test_inode_map();
+        let map = test_inode_map();
         assert_eq!(map.get_generation(FUSE_ROOT_ID), Some(0));
 
-        map.next_generation = u32::MAX;
-        assert_eq!(map.allocate_generation(None), u64::from(u32::MAX));
-        assert_eq!(map.allocate_generation(None), 1);
-        assert_eq!(map.allocate_generation(Some(2)), 3);
+        assert_eq!(InodeMap::avoid_collision(0, None), 1);
+        assert_eq!(InodeMap::avoid_collision(0, Some(1)), 2);
+        assert_eq!(
+            InodeMap::avoid_collision(u32::MAX, None),
+            u64::from(u32::MAX)
+        );
+        assert_eq!(
+            InodeMap::avoid_collision(u32::MAX, Some(u64::from(u32::MAX))),
+            1
+        );
     }
 
     #[test]
@@ -3137,9 +3188,22 @@ mod tests {
             false,
         ));
         // Still linked (or hard link removed with unlinked = false): should NOT bump generation,
-        // even after FORGET on the removed link.
+        // even after FORGET on the removed link and >4096 unrelated FORGETs.
         map.mark_path_removed(30, "/mnt/one", false);
         map.decrease_ref(30, 1);
+        for other_ino in 1_000..6_000u64 {
+            let (assigned, _) = map.register_entry(make_entry(
+                None,
+                1,
+                other_ino,
+                FileType::RegularFile,
+                &format!("/mnt/other-{}", other_ino),
+                BackingIdentity::None,
+                true,
+            ));
+            map.decrease_ref(assigned, 1);
+        }
+        assert!(map.fallback_generations.is_empty());
         assert_eq!(
             map.register_entry(make_entry(
                 None,
@@ -3167,6 +3231,35 @@ mod tests {
         ));
         assert_ne!(g2, g1);
 
+        // Unlink + full FORGET + reuse bumps generation, and subsequent FORGET keeps the new one.
+        map.mark_path_removed(30, "/mnt/three", true);
+        map.decrease_ref(30, 2);
+        assert_eq!(map.get_generation(30), None);
+        let (_, g2_reused) = map.register_entry(make_entry(
+            None,
+            1,
+            30,
+            FileType::RegularFile,
+            "/mnt/three-b",
+            BackingIdentity::None,
+            false,
+        ));
+        assert_ne!(g2_reused, g2);
+        map.decrease_ref(30, 1);
+        assert_eq!(
+            map.register_entry(make_entry(
+                None,
+                1,
+                30,
+                FileType::RegularFile,
+                "/mnt/three-b",
+                BackingIdentity::None,
+                false,
+            ))
+            .1,
+            g2_reused
+        );
+
         // Exclusive create forces new generation even without prior unlink.
         let (_, g3) = map.register_entry(make_entry(
             None,
@@ -3177,7 +3270,7 @@ mod tests {
             BackingIdentity::None,
             true,
         ));
-        assert_ne!(g3, g2);
+        assert_ne!(g3, g2_reused);
 
         // Kind change forces new generation.
         let (_, g4) = map.register_entry(make_entry(

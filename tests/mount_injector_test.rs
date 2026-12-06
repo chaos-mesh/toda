@@ -263,7 +263,7 @@ fn submount_same_inode_keeps_open_file_readable() -> Result<()> {
 
 fn verify_submount_inode_isolation(root: &Path) -> Result<()> {
     use std::os::fd::OwnedFd;
-    use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::{DirEntryExt, FileExt};
 
     let target = root.join("target");
     let src1 = root.join("src1");
@@ -321,6 +321,19 @@ fn verify_submount_inode_isolation(root: &Path) -> Result<()> {
     let response: Value = serde_json::from_str(&response)?;
     assert_eq!(response["result"], "ok", "get_status returned {}", response);
 
+    // First readdir on submounts (before any LOOKUP/stat on f1/f2) must already return stable virtual d_ino.
+    let sub1_first: Vec<_> = fs::read_dir(&sub1)?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+    let sub2_first: Vec<_> = fs::read_dir(&sub2)?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(sub1_first.len(), 1);
+    assert_eq!(sub2_first.len(), 1);
+    assert_eq!(sub1_first[0].0, std::ffi::OsString::from("f1"));
+    assert_eq!(sub2_first[0].0, std::ffi::OsString::from("f2"));
+    assert_ne!(sub1_first[0].1, sub2_first[0].1);
+
     // Check direct tmpfs submounts (backing root st_ino == 1).
     let d1_file = fs::File::open(direct_sub1.join("d1.txt"))?;
     let mut buf = [0u8; 16];
@@ -335,10 +348,12 @@ fn verify_submount_inode_isolation(root: &Path) -> Result<()> {
     // Check bind-mounted submounts where f1 and f2 share backing st_ino on distinct st_devs.
     let f1_file = fs::File::open(sub1.join("f1"))?;
     let f1_fuse_ino = f1_file.metadata()?.ino();
+    assert_eq!(f1_fuse_ino, sub1_first[0].1);
     let n = f1_file.read_at(&mut buf, 0)?;
     assert_eq!(&buf[..n], b"from-sub1");
 
     let f2_meta = fs::metadata(sub2.join("f2"))?;
+    assert_eq!(f2_meta.ino(), sub2_first[0].1);
     assert_ne!(f2_meta.ino(), f1_fuse_ino);
     assert_eq!(fs::read(sub2.join("f2"))?, b"from-sub2");
 
@@ -350,11 +365,11 @@ fn verify_submount_inode_isolation(root: &Path) -> Result<()> {
     assert_eq!(f1_meta_after.len(), 9);
     nix::unistd::close(OwnedFd::from(f1_file))?;
 
-    // Directory listing on submounts still resolves entries cleanly.
-    let sub1_names: Vec<_> = fs::read_dir(&sub1)?
-        .map(|e| e.map(|entry| entry.file_name()))
+    // Second readdir after stat/open must return the exact same d_ino as the first readdir.
+    let sub1_second: Vec<_> = fs::read_dir(&sub1)?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
         .collect::<std::result::Result<_, _>>()?;
-    assert_eq!(sub1_names, vec![std::ffi::OsString::from("f1")]);
+    assert_eq!(sub1_second, sub1_first);
 
     kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM)?;
     let deadline = Instant::now() + Duration::from_secs(10);
