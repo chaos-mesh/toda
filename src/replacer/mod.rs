@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
@@ -23,6 +24,7 @@ struct ProcessReplacement {
     fds: Vec<FdChange>,
     cwd: Option<CwdChange>,
     mappings: Vec<MappingChange>,
+    pagemap: Option<File>,
     prepared: bool,
 }
 
@@ -92,6 +94,7 @@ impl UnionReplacer {
                     fds: Vec::new(),
                     cwd: None,
                     mappings: Vec::new(),
+                    pagemap: None,
                     prepared: false,
                 });
                 return Err(error)
@@ -102,6 +105,7 @@ impl UnionReplacer {
                 fds: Vec::new(),
                 cwd: None,
                 mappings: Vec::new(),
+                pagemap: None,
                 prepared: false,
             });
             let plan = self.processes.last_mut().unwrap();
@@ -150,10 +154,13 @@ impl UnionReplacer {
                             }
                         };
                         let mut change = MappingChange::new(map, target);
-                        change.validate(process.pid, page_size(), vm_flags)?;
+                        change.validate(page_size(), vm_flags)?;
                         plan.mappings.push(change);
                     }
                 }
+            }
+            if !plan.mappings.is_empty() {
+                plan.pagemap = Some(File::open(format!("/proc/{}/pagemap", process.pid))?);
             }
             let excluded: Vec<_> = plan
                 .mappings
@@ -252,8 +259,11 @@ impl Replacer for UnionReplacer {
             if let Some(cwd) = &mut plan.cwd {
                 cwd.stage(&mut plan.process)?;
             }
-            for map in &mut plan.mappings {
-                map.stage(&mut plan.process, page_size())?;
+            if let Some(pagemap) = &plan.pagemap {
+                let page = page_size();
+                for map in &mut plan.mappings {
+                    map.stage(&mut plan.process, page, pagemap)?;
+                }
             }
         }
         for plan in &mut self.processes {

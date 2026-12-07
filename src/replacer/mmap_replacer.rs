@@ -93,12 +93,7 @@ impl MappingChange {
         }
     }
 
-    pub fn validate(
-        &mut self,
-        pid: i32,
-        page: u64,
-        smaps_flags: &HashMap<(u64, u64), String>,
-    ) -> Result<()> {
+    pub fn validate(&mut self, page: u64, smaps_flags: &HashMap<(u64, u64), String>) -> Result<()> {
         ensure!(
             self.address.is_multiple_of(page)
                 && self.length.is_multiple_of(page)
@@ -120,11 +115,28 @@ impl MappingChange {
         );
         self.shared_writable =
             self.flags == libc::MAP_SHARED && flags.split_whitespace().any(|flag| flag == "mw");
-        File::open(format!("/proc/{pid}/pagemap"))?;
         Ok(())
     }
 
-    pub fn stage(&mut self, process: &mut TracedProcess, page: u64) -> Result<()> {
+    fn map_stage(
+        &mut self,
+        process: &mut TracedProcess,
+        prot: i32,
+        fd: u64,
+        backup: u64,
+    ) -> Result<u64> {
+        let addr = process.map(self.length, prot, self.flags, fd, self.offset)?;
+        self.backup_slot = None;
+        self.state = MappingState::Staged {
+            stage: addr,
+            backup: Some(backup),
+        };
+        process.close(fd)?;
+        self.file = None;
+        Ok(addr)
+    }
+
+    pub fn stage(&mut self, process: &mut TracedProcess, page: u64, pagemap: &File) -> Result<()> {
         if !matches!(self.state, MappingState::Planned) {
             return Ok(());
         }
@@ -143,24 +155,16 @@ impl MappingChange {
             0,
         )?;
         self.backup_slot = Some(backup);
-        let prot = if self.flags == libc::MAP_PRIVATE {
-            libc::PROT_READ | libc::PROT_WRITE
-        } else {
-            self.prot
-        };
-        let stage = process.map(self.length, prot, self.flags, fd, self.offset)?;
-        self.backup_slot = None;
-        self.state = MappingState::Staged {
-            stage,
-            backup: Some(backup),
-        };
+
         if self.flags == libc::MAP_PRIVATE {
             const CHUNK_PAGES: usize = 4096;
-            let pagemap = File::open(format!("/proc/{}/pagemap", process.pid))?;
             let total_pages = (self.length / page) as usize;
             let mut entries = vec![0u8; total_pages.min(CHUNK_PAGES) * 8];
             let mut bytes = Vec::new();
+            let mut stage: Option<u64> = None;
+            let mut stage_prot = self.prot;
             let mut page_index = 0usize;
+
             while page_index < total_pages {
                 let chunk = (total_pages - page_index).min(CHUNK_PAGES);
                 let buf = &mut entries[..chunk * 8];
@@ -171,17 +175,42 @@ impl MappingChange {
                     if !page_needs_private_copy(bits) {
                         continue;
                     }
+                    let target_stage = match stage {
+                        Some(addr) => addr,
+                        None => {
+                            stage_prot = if self.prot & libc::PROT_WRITE != 0 {
+                                self.prot
+                            } else {
+                                libc::PROT_READ | libc::PROT_WRITE
+                            };
+                            let addr = self.map_stage(process, stage_prot, fd, backup)?;
+                            stage = Some(addr);
+                            addr
+                        }
+                    };
                     if bytes.is_empty() {
                         bytes.resize(page as usize, 0);
                     }
                     let offset = (page_index + i) as u64 * page;
                     process.read_memory(self.address + offset, &mut bytes)?;
-                    process.write_mem(stage + offset, &bytes)?;
+                    process.write_mem(target_stage + offset, &bytes)?;
                 }
                 page_index += chunk;
             }
+
+            match stage {
+                Some(addr) => {
+                    if stage_prot != self.prot {
+                        process.protect(addr, self.length, self.prot)?;
+                    }
+                }
+                None => {
+                    self.map_stage(process, self.prot, fd, backup)?;
+                }
+            }
+        } else {
+            self.map_stage(process, self.prot, fd, backup)?;
         }
-        process.protect(stage, self.length, self.prot)?;
         Ok(())
     }
 
