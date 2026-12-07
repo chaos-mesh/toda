@@ -7,7 +7,7 @@ mod utils;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, OsStr, OsString};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -855,16 +855,50 @@ impl<T> FhMap<T> {
     fn get(&self, key: usize) -> Result<&T> {
         self.0.get(key).ok_or(Error::FhNotFound { fh: key as u64 })
     }
-    fn get_mut(&mut self, key: usize) -> Result<&mut T> {
-        self.0
-            .get_mut(key)
-            .ok_or(Error::FhNotFound { fh: key as u64 })
+}
+
+#[derive(Debug)]
+struct SharedDir {
+    dir: std::sync::Mutex<dir::Dir>,
+    raw_fd: RawFd,
+}
+
+unsafe impl Send for SharedDir {}
+unsafe impl Sync for SharedDir {}
+
+impl SharedDir {
+    fn new(dir: dir::Dir) -> Self {
+        let raw_fd = dir.as_raw_fd();
+        Self {
+            dir: std::sync::Mutex::new(dir),
+            raw_fd,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum SharedFd {
+    File(Arc<OwnedFd>),
+    Dir(Arc<SharedDir>),
+}
+
+impl SharedFd {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            SharedFd::File(fd) => fd.as_raw_fd(),
+            SharedFd::Dir(dir) => dir.raw_fd,
+        }
+    }
+
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: The Arc keeps the underlying OwnedFd / dir::Dir open for at least `&self`.
+        unsafe { BorrowedFd::borrow_raw(self.as_raw_fd()) }
     }
 }
 
 #[derive(Debug)]
 pub struct Dir {
-    dir: dir::Dir,
+    dir: Arc<SharedDir>,
     ino: u64,
     generation: u64,
     backing_dev: u64,
@@ -882,7 +916,7 @@ impl Dir {
         path: P,
     ) -> Dir {
         Dir {
-            dir,
+            dir: Arc::new(SharedDir::new(dir)),
             ino,
             generation,
             backing_dev,
@@ -893,25 +927,15 @@ impl Dir {
     fn original_path(&self) -> &Path {
         &self.original_path
     }
-}
-
-impl std::ops::Deref for Dir {
-    type Target = dir::Dir;
-
-    fn deref(&self) -> &Self::Target {
-        &self.dir
-    }
-}
-
-impl std::ops::DerefMut for Dir {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.dir
+    fn clone_fd(&self) -> SharedFd {
+        SharedFd::Dir(self.dir.clone())
     }
 }
 
 #[derive(Debug)]
 pub struct File {
     pub fd: RawFd,
+    owned_fd: Arc<OwnedFd>,
     ino: u64,
     generation: u64,
     writable: bool,
@@ -919,9 +943,17 @@ pub struct File {
 }
 
 impl File {
-    fn new<P: AsRef<Path>>(fd: RawFd, ino: u64, generation: u64, writable: bool, path: P) -> File {
+    fn new<P: AsRef<Path>>(
+        fd: OwnedFd,
+        ino: u64,
+        generation: u64,
+        writable: bool,
+        path: P,
+    ) -> File {
+        let raw_fd = fd.as_raw_fd();
         File {
-            fd,
+            fd: raw_fd,
+            owned_fd: Arc::new(fd),
             ino,
             generation,
             writable,
@@ -931,6 +963,9 @@ impl File {
     fn original_path(&self) -> &Path {
         &self.original_path
     }
+    fn clone_fd(&self) -> SharedFd {
+        SharedFd::File(self.owned_fd.clone())
+    }
 }
 
 fn is_writable_open_flags(flags: i32) -> bool {
@@ -938,7 +973,7 @@ fn is_writable_open_flags(flags: i32) -> bool {
 }
 
 struct OpenDescriptor {
-    fd: OwnedFd,
+    fd: SharedFd,
     generation: u64,
     original_path: PathBuf,
 }
@@ -949,13 +984,10 @@ enum XattrTarget<'a> {
         _guard: RwLockReadGuard<'a, ()>,
     },
     Fd {
-        fd: OwnedFd,
+        fd: SharedFd,
         path: PathBuf,
     },
 }
-
-unsafe impl Send for Dir {}
-unsafe impl Sync for Dir {}
 
 impl HookFs {
     pub fn new<P1: AsRef<Path>, P2: AsRef<Path>>(
@@ -1131,21 +1163,16 @@ impl HookFs {
         Ok(())
     }
 
-    async fn lookup_open_descriptor_by_fh(
-        &self,
-        ino: u64,
-        fh: u64,
-    ) -> Result<Option<OpenDescriptor>> {
+    async fn lookup_open_descriptor_by_fh(&self, ino: u64, fh: u64) -> Option<OpenDescriptor> {
         {
             let opened_files = self.opened_files.read().await;
             if let Ok(file) = opened_files.get(fh as usize) {
                 if file.ino == ino {
-                    let fd = nix::unistd::dup(unsafe { BorrowedFd::borrow_raw(file.fd) })?;
-                    return Ok(Some(OpenDescriptor {
-                        fd,
+                    return Some(OpenDescriptor {
+                        fd: file.clone_fd(),
                         generation: file.generation,
                         original_path: file.original_path().to_owned(),
-                    }));
+                    });
                 }
             }
         }
@@ -1153,16 +1180,15 @@ impl HookFs {
             let opened_dirs = self.opened_dirs.read().await;
             if let Ok(dir) = opened_dirs.get(fh as usize) {
                 if dir.ino == ino {
-                    let fd = nix::unistd::dup(dir.as_fd())?;
-                    return Ok(Some(OpenDescriptor {
-                        fd,
+                    return Some(OpenDescriptor {
+                        fd: dir.clone_fd(),
                         generation: dir.generation,
                         original_path: dir.original_path().to_owned(),
-                    }));
+                    });
                 }
             }
         }
-        Ok(None)
+        None
     }
 
     async fn lookup_open_descriptor_by_ino(
@@ -1170,7 +1196,7 @@ impl HookFs {
         ino: u64,
         current_gen: Option<u64>,
         prefer_writable: bool,
-    ) -> Result<Option<OpenDescriptor>> {
+    ) -> Option<OpenDescriptor> {
         {
             let opened_files = self.opened_files.read().await;
             let matched = if prefer_writable {
@@ -1196,12 +1222,11 @@ impl HookFs {
                 })
             };
             if let Some(file) = matched {
-                let fd = nix::unistd::dup(unsafe { BorrowedFd::borrow_raw(file.fd) })?;
-                return Ok(Some(OpenDescriptor {
-                    fd,
+                return Some(OpenDescriptor {
+                    fd: file.clone_fd(),
                     generation: file.generation,
                     original_path: file.original_path().to_owned(),
-                }));
+                });
             }
         }
         {
@@ -1211,15 +1236,14 @@ impl HookFs {
                     .then_some(dir)
             });
             if let Some(dir) = matched {
-                let fd = nix::unistd::dup(dir.as_fd())?;
-                return Ok(Some(OpenDescriptor {
-                    fd,
+                return Some(OpenDescriptor {
+                    fd: dir.clone_fd(),
                     generation: dir.generation,
                     original_path: dir.original_path().to_owned(),
-                }));
+                });
             }
         }
-        Ok(None)
+        None
     }
 
     async fn lookup_open_descriptor(
@@ -1228,10 +1252,10 @@ impl HookFs {
         fh: Option<u64>,
         current_gen: Option<u64>,
         prefer_writable: bool,
-    ) -> Result<Option<OpenDescriptor>> {
+    ) -> Option<OpenDescriptor> {
         if let Some(fh) = fh {
-            if let Some(desc) = self.lookup_open_descriptor_by_fh(ino, fh).await? {
-                return Ok(Some(desc));
+            if let Some(desc) = self.lookup_open_descriptor_by_fh(ino, fh).await {
+                return Some(desc);
             }
         }
         self.lookup_open_descriptor_by_ino(ino, current_gen, prefer_writable)
@@ -1242,16 +1266,16 @@ impl HookFs {
         &self,
         ino: u64,
         file_generation: u64,
-        fd: OwnedFd,
+        fd: SharedFd,
         fallback_path: PathBuf,
-    ) -> Result<(OwnedFd, PathBuf)> {
+    ) -> Result<(SharedFd, PathBuf)> {
         let paths = self
             .inode_map
             .read()
             .await
             .get_paths_for_generation(ino, file_generation);
         spawn_blocking(move || -> Result<_> {
-            let descriptor_stat = stat::fstat(&fd)?;
+            let descriptor_stat = stat::fstat(fd.as_fd())?;
             let path = paths
                 .into_iter()
                 .rev()
@@ -1322,7 +1346,7 @@ impl HookFs {
                 let current_gen = self.inode_map.read().await.get_generation(ino);
                 if let Some(desc) = self
                     .lookup_open_descriptor_by_ino(ino, current_gen, false)
-                    .await?
+                    .await
                 {
                     let (fd, path) = self
                         .resolve_descriptor_filter_path(
@@ -1342,6 +1366,41 @@ impl HookFs {
             }
             Err(err) => Err(err),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn setattr_by_path(
+        &self,
+        ino: u64,
+        path: &Path,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+    ) -> Result<FileAttr> {
+        if uid.is_some() || gid.is_some() {
+            async_lchown(path, uid, gid).await?;
+        }
+
+        if let Some(mode) = mode {
+            async_fchmodat(path, mode).await?;
+        }
+
+        if let Some(size) = size {
+            let truncate_len = <libc::off_t as std::convert::TryFrom<u64>>::try_from(size)
+                .map_err(|_| Error::Sys(Errno::EINVAL))?;
+            async_truncate(path, truncate_len).await?;
+        }
+
+        if atime.is_some() || mtime.is_some() {
+            let times = [convert_time(atime), convert_time(mtime)];
+            let cpath = CString::new(path.as_os_str().as_bytes())?;
+            async_utimensat(cpath, times).await?;
+        }
+
+        self.get_file_attr(ino, path).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1375,13 +1434,13 @@ impl HookFs {
 
         let raw_stat = spawn_blocking(move || -> Result<stat::FileStat> {
             if uid.is_some() || gid.is_some() {
-                fchown(&fd, uid.map(Uid::from_raw), gid.map(Gid::from_raw))?;
+                fchown(fd.as_fd(), uid.map(Uid::from_raw), gid.map(Gid::from_raw))?;
             }
             if let Some(mode) = mode {
-                stat::fchmod(&fd, stat::Mode::from_bits_truncate(mode))?;
+                stat::fchmod(fd.as_fd(), stat::Mode::from_bits_truncate(mode))?;
             }
             if let Some(len) = truncate_len {
-                ftruncate(&fd, len)?;
+                ftruncate(fd.as_fd(), len)?;
             }
             if let Some(times) = times {
                 let ret = unsafe { libc::futimens(fd.as_raw_fd(), times.as_ptr()) };
@@ -1389,7 +1448,7 @@ impl HookFs {
                     return Err(Error::last());
                 }
             }
-            Ok(stat::fstat(&fd)?)
+            Ok(stat::fstat(fd.as_fd())?)
         })
         .await??;
 
@@ -1481,13 +1540,13 @@ impl AsyncFileSystemImpl for HookFs {
         let current_gen = self.inode_map.read().await.get_generation(ino);
         let (stat, path) = if let Some(desc) = self
             .lookup_open_descriptor(ino, fh, current_gen, false)
-            .await?
+            .await
         {
             let (fd, path) = self
                 .resolve_descriptor_filter_path(ino, desc.generation, desc.fd, desc.original_path)
                 .await?;
             inject!(self, GETATTR, &path);
-            let stat = spawn_blocking(move || stat::fstat(&fd)).await??;
+            let stat = spawn_blocking(move || stat::fstat(fd.as_fd())).await??;
             let mut stat = convert_libc_stat_to_fuse_stat(stat)?;
             if ino != FUSE_ROOT_ID {
                 stat.ino = INodeNo(ino);
@@ -1539,7 +1598,7 @@ impl AsyncFileSystemImpl for HookFs {
         trace!("setattr");
 
         if let Some(fh) = fh {
-            if let Some(desc) = self.lookup_open_descriptor_by_fh(ino, fh).await? {
+            if let Some(desc) = self.lookup_open_descriptor_by_fh(ino, fh).await {
                 return self
                     .setattr_by_fd(ino, desc, mode, uid, gid, size, atime, mtime, false)
                     .await;
@@ -1568,7 +1627,7 @@ impl AsyncFileSystemImpl for HookFs {
                 let current_gen = self.inode_map.read().await.get_generation(ino);
                 if let Some(desc) = self
                     .lookup_open_descriptor_by_ino(ino, current_gen, size.is_some())
-                    .await?
+                    .await
                 {
                     return self
                         .setattr_by_fd(ino, desc, mode, uid, gid, size, atime, mtime, injected)
@@ -1579,27 +1638,26 @@ impl AsyncFileSystemImpl for HookFs {
             Err(err) => return Err(err),
         };
 
-        if uid.is_some() || gid.is_some() {
-            async_lchown(&path, uid, gid).await?;
-        }
-
-        if let Some(mode) = mode {
-            async_fchmodat(&path, mode).await?;
-        }
-
-        if let Some(size) = size {
-            let truncate_len = <libc::off_t as std::convert::TryFrom<u64>>::try_from(size)
-                .map_err(|_| Error::Sys(Errno::EINVAL))?;
-            async_truncate(&path, truncate_len).await?;
-        }
-
-        if atime.is_some() || mtime.is_some() {
-            let times = [convert_time(atime), convert_time(mtime)];
-            let cpath = CString::new(path.as_os_str().as_bytes())?;
-            async_utimensat(cpath, times).await?;
-        }
-
-        let stat = self.get_file_attr(ino, &path).await?;
+        let stat = match self
+            .setattr_by_path(ino, &path, mode, uid, gid, size, atime, mtime)
+            .await
+        {
+            Ok(stat) => stat,
+            Err(Error::Sys(Errno::ENOENT)) => {
+                drop(_path_guard);
+                let current_gen = self.inode_map.read().await.get_generation(ino);
+                if let Some(desc) = self
+                    .lookup_open_descriptor_by_ino(ino, current_gen, size.is_some())
+                    .await
+                {
+                    return self
+                        .setattr_by_fd(ino, desc, mode, uid, gid, size, atime, mtime, injected)
+                        .await;
+                }
+                return Err(Error::Sys(Errno::ENOENT));
+            }
+            Err(err) => return Err(err),
+        };
         drop(_path_guard);
         trace!("return with {:?}", stat);
         let mut reply = Attr::new(stat);
@@ -2101,7 +2159,7 @@ impl AsyncFileSystemImpl for HookFs {
         drop(path_guard);
 
         let fh = self.opened_files.write().await.insert(File::new(
-            fd.into_raw_fd(),
+            fd,
             ino,
             target.generation,
             is_writable_open_flags(flags),
@@ -2193,7 +2251,12 @@ impl AsyncFileSystemImpl for HookFs {
 
         let file = self.opened_files.write().await.try_remove(fh as usize);
         if let Some(file) = file {
-            async_close(file.fd).await?;
+            match Arc::try_unwrap(file.owned_fd) {
+                Ok(owned_fd) => async_close(owned_fd.into_raw_fd()).await?,
+                Err(shared_fd) => {
+                    spawn_blocking(move || drop(shared_fd)).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -2280,17 +2343,18 @@ impl AsyncFileSystemImpl for HookFs {
 
         let offset = offset as usize;
         let (dir_fd, dir_backing_dev, dir_parent_backing, mut entries) = {
-            let mut opened_dirs = self.opened_dirs.write().await;
-            let dir = opened_dirs.get_mut(fh as usize)?;
+            let opened_dirs = self.opened_dirs.read().await;
+            let dir = opened_dirs.get(fh as usize)?;
             let backing_dev = dir.backing_dev;
             let parent_backing = dir.parent_backing;
+            let mut dir_guard = dir.dir.dir.lock().unwrap_or_else(|e| e.into_inner());
             // TODO: optimize the implementation
-            let all_entries: Vec<_> = dir.iter().collect();
+            let all_entries: Vec<_> = dir_guard.iter().collect();
             if offset >= all_entries.len() {
                 trace!("empty reply");
                 return Ok(());
             }
-            let dir_fd = Arc::new(nix::unistd::dup(dir.as_fd())?);
+            let dir_fd = dir.clone_fd();
             let mut entries = Vec::with_capacity(all_entries.len() - offset);
             for (index, entry) in all_entries.into_iter().enumerate().skip(offset) {
                 let entry = entry?;
@@ -2317,7 +2381,7 @@ impl AsyncFileSystemImpl for HookFs {
                                 (dir_backing_dev, entry_ino)
                             } else {
                                 stat::fstatat(
-                                    &*dir_fd_clone,
+                                    dir_fd_clone.as_fd(),
                                     name.as_os_str(),
                                     AtFlags::AT_SYMLINK_NOFOLLOW,
                                 )
@@ -2383,7 +2447,10 @@ impl AsyncFileSystemImpl for HookFs {
     async fn releasedir(&self, _ino: u64, fh: u64, _flags: i32) -> Result<()> {
         trace!("releasedir");
 
-        self.opened_dirs.write().await.try_remove(fh as usize);
+        let dir = self.opened_dirs.write().await.try_remove(fh as usize);
+        if let Some(dir) = dir {
+            spawn_blocking(move || drop(dir)).await?;
+        }
         Ok(())
     }
 
@@ -2393,15 +2460,18 @@ impl AsyncFileSystemImpl for HookFs {
         let (fd, dir_generation, original_path) = {
             let opened_dirs = self.opened_dirs.read().await;
             let dir = opened_dirs.get(fh as usize)?;
-            let fd = nix::unistd::dup(dir.as_fd())?;
-            (fd, dir.generation, dir.original_path().to_owned())
+            (
+                dir.clone_fd(),
+                dir.generation,
+                dir.original_path().to_owned(),
+            )
         };
         let (fd, path) = self
             .resolve_descriptor_filter_path(ino, dir_generation, fd, original_path)
             .await?;
         inject!(self, FSYNCDIR, &path);
 
-        spawn_blocking(move || fsync(&fd)).await??;
+        spawn_blocking(move || fsync(fd.as_fd())).await??;
         Ok(())
     }
 
@@ -2440,13 +2510,30 @@ impl AsyncFileSystemImpl for HookFs {
     ) -> Result<()> {
         trace!("setxattr");
         let target = self.resolve_xattr_target(ino, &Method::SETXATTR).await?;
-        let name = CString::new(name.as_bytes())?;
+        let name = Arc::new(CString::new(name.as_bytes())?);
+        let value: Arc<[u8]> = value.into();
 
         match target {
             XattrTarget::Path { path, _guard } => {
                 let cpath = CString::new(path.as_os_str().as_bytes())?;
-                async_setxattr(cpath, name, value, flags).await?;
-                drop(_guard);
+                match async_setxattr(cpath, name.clone(), value.clone(), flags).await {
+                    Ok(()) => {
+                        drop(_guard);
+                    }
+                    Err(Error::Sys(Errno::ENOENT)) => {
+                        drop(_guard);
+                        let current_gen = self.inode_map.read().await.get_generation(ino);
+                        if let Some(desc) = self
+                            .lookup_open_descriptor_by_ino(ino, current_gen, false)
+                            .await
+                        {
+                            async_fsetxattr(desc.fd, name, value, flags).await?;
+                        } else {
+                            return Err(Error::Sys(Errno::ENOENT));
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             XattrTarget::Fd { fd, path: _ } => {
                 async_fsetxattr(fd, name, value, flags).await?;
@@ -2460,14 +2547,31 @@ impl AsyncFileSystemImpl for HookFs {
     async fn getxattr(&self, ino: u64, name: OsString, size: u32) -> Result<Xattr> {
         trace!("getxattr");
         let target = self.resolve_xattr_target(ino, &Method::GETXATTR).await?;
-        let name = CString::new(name.as_bytes())?;
+        let name = Arc::new(CString::new(name.as_bytes())?);
 
         let (path, mut reply) = match target {
             XattrTarget::Path { path, _guard } => {
                 let cpath = CString::new(path.as_os_str().as_bytes())?;
-                let reply = async_getxattr(cpath, name, size as usize).await?;
-                drop(_guard);
-                (path, reply)
+                match async_getxattr(cpath, name.clone(), size as usize).await {
+                    Ok(reply) => {
+                        drop(_guard);
+                        (path, reply)
+                    }
+                    Err(Error::Sys(Errno::ENOENT)) => {
+                        drop(_guard);
+                        let current_gen = self.inode_map.read().await.get_generation(ino);
+                        if let Some(desc) = self
+                            .lookup_open_descriptor_by_ino(ino, current_gen, false)
+                            .await
+                        {
+                            let reply = async_fgetxattr(desc.fd, name, size as usize).await?;
+                            (desc.original_path, reply)
+                        } else {
+                            return Err(Error::Sys(Errno::ENOENT));
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             XattrTarget::Fd { fd, path } => {
                 let reply = async_fgetxattr(fd, name, size as usize).await?;
@@ -2489,9 +2593,26 @@ impl AsyncFileSystemImpl for HookFs {
         let (path, mut reply) = match target {
             XattrTarget::Path { path, _guard } => {
                 let cpath = CString::new(path.as_os_str().as_bytes())?;
-                let reply = async_listxattr(cpath, size as usize).await?;
-                drop(_guard);
-                (path, reply)
+                match async_listxattr(cpath, size as usize).await {
+                    Ok(reply) => {
+                        drop(_guard);
+                        (path, reply)
+                    }
+                    Err(Error::Sys(Errno::ENOENT)) => {
+                        drop(_guard);
+                        let current_gen = self.inode_map.read().await.get_generation(ino);
+                        if let Some(desc) = self
+                            .lookup_open_descriptor_by_ino(ino, current_gen, false)
+                            .await
+                        {
+                            let reply = async_flistxattr(desc.fd, size as usize).await?;
+                            (desc.original_path, reply)
+                        } else {
+                            return Err(Error::Sys(Errno::ENOENT));
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             XattrTarget::Fd { fd, path } => {
                 let reply = async_flistxattr(fd, size as usize).await?;
@@ -2508,13 +2629,29 @@ impl AsyncFileSystemImpl for HookFs {
     async fn removexattr(&self, ino: u64, name: OsString) -> Result<()> {
         trace!("removexattr");
         let target = self.resolve_xattr_target(ino, &Method::REMOVEXATTR).await?;
-        let name = CString::new(name.as_bytes())?;
+        let name = Arc::new(CString::new(name.as_bytes())?);
 
         match target {
             XattrTarget::Path { path, _guard } => {
                 let cpath = CString::new(path.as_os_str().as_bytes())?;
-                async_removexattr(cpath, name).await?;
-                drop(_guard);
+                match async_removexattr(cpath, name.clone()).await {
+                    Ok(()) => {
+                        drop(_guard);
+                    }
+                    Err(Error::Sys(Errno::ENOENT)) => {
+                        drop(_guard);
+                        let current_gen = self.inode_map.read().await.get_generation(ino);
+                        if let Some(desc) = self
+                            .lookup_open_descriptor_by_ino(ino, current_gen, false)
+                            .await
+                        {
+                            async_fremovexattr(desc.fd, name).await?;
+                        } else {
+                            return Err(Error::Sys(Errno::ENOENT));
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             XattrTarget::Fd { fd, path: _ } => {
                 async_fremovexattr(fd, name).await?;
@@ -2599,7 +2736,7 @@ impl AsyncFileSystemImpl for HookFs {
         drop(path_guard);
         stat.ino = INodeNo(fuse_ino);
         let fh = self.opened_files.write().await.insert(File::new(
-            fd.into_raw_fd(),
+            fd,
             fuse_ino,
             generation,
             is_writable_open_flags(flags),
@@ -2671,14 +2808,12 @@ impl AsyncFileSystemImpl for HookFs {
             let opened_dirs = self.opened_dirs.read().await;
             let dir = opened_dirs.get(fh as usize)?;
             let path = dir.original_path().to_owned();
-            let fd = nix::unistd::dup(dir.as_fd())?;
-            (fd, path)
+            (dir.clone_fd(), path)
         } else {
             let opened_files = self.opened_files.read().await;
             let file = opened_files.get(fh as usize)?;
             let path = file.original_path().to_owned();
-            let fd = nix::unistd::dup(unsafe { BorrowedFd::borrow_raw(file.fd) })?;
-            (fd, path)
+            (file.clone_fd(), path)
         };
         inject!(self, IOCTL, &path);
 
@@ -2690,7 +2825,12 @@ impl AsyncFileSystemImpl for HookFs {
     }
 }
 
-async fn async_setxattr(path: CString, name: CString, data: Vec<u8>, flags: i32) -> Result<()> {
+async fn async_setxattr(
+    path: CString,
+    name: Arc<CString>,
+    data: Arc<[u8]>,
+    flags: i32,
+) -> Result<()> {
     spawn_blocking(move || {
         let data_ptr = if data.is_empty() {
             std::ptr::null()
@@ -2708,7 +2848,12 @@ async fn async_setxattr(path: CString, name: CString, data: Vec<u8>, flags: i32)
     .await?
 }
 
-async fn async_fsetxattr(fd: OwnedFd, name: CString, data: Vec<u8>, flags: i32) -> Result<()> {
+async fn async_fsetxattr(
+    fd: SharedFd,
+    name: Arc<CString>,
+    data: Arc<[u8]>,
+    flags: i32,
+) -> Result<()> {
     spawn_blocking(move || {
         let data_ptr = if data.is_empty() {
             std::ptr::null()
@@ -2726,7 +2871,7 @@ async fn async_fsetxattr(fd: OwnedFd, name: CString, data: Vec<u8>, flags: i32) 
     .await?
 }
 
-async fn async_getxattr(path: CString, name: CString, size: usize) -> Result<Xattr> {
+async fn async_getxattr(path: CString, name: Arc<CString>, size: usize) -> Result<Xattr> {
     spawn_blocking(move || {
         if size == 0 {
             let ret = unsafe { lgetxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
@@ -2756,7 +2901,7 @@ async fn async_getxattr(path: CString, name: CString, size: usize) -> Result<Xat
     .await?
 }
 
-async fn async_fgetxattr(fd: OwnedFd, name: CString, size: usize) -> Result<Xattr> {
+async fn async_fgetxattr(fd: SharedFd, name: Arc<CString>, size: usize) -> Result<Xattr> {
     spawn_blocking(move || {
         if size == 0 {
             let ret = unsafe { fgetxattr(fd.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0) };
@@ -2810,7 +2955,7 @@ async fn async_listxattr(path: CString, size: usize) -> Result<Xattr> {
     .await?
 }
 
-async fn async_flistxattr(fd: OwnedFd, size: usize) -> Result<Xattr> {
+async fn async_flistxattr(fd: SharedFd, size: usize) -> Result<Xattr> {
     spawn_blocking(move || {
         if size == 0 {
             let ret = unsafe { flistxattr(fd.as_raw_fd(), std::ptr::null_mut(), 0) };
@@ -2834,7 +2979,7 @@ async fn async_flistxattr(fd: OwnedFd, size: usize) -> Result<Xattr> {
     .await?
 }
 
-async fn async_removexattr(path: CString, name: CString) -> Result<()> {
+async fn async_removexattr(path: CString, name: Arc<CString>) -> Result<()> {
     spawn_blocking(move || {
         let ret = unsafe { lremovexattr(path.as_ptr(), name.as_ptr()) };
         if ret == -1 {
@@ -2846,7 +2991,7 @@ async fn async_removexattr(path: CString, name: CString) -> Result<()> {
     .await?
 }
 
-async fn async_fremovexattr(fd: OwnedFd, name: CString) -> Result<()> {
+async fn async_fremovexattr(fd: SharedFd, name: Arc<CString>) -> Result<()> {
     spawn_blocking(move || {
         let ret = unsafe { fremovexattr(fd.as_raw_fd(), name.as_ptr()) };
         if ret == -1 {
@@ -3078,7 +3223,7 @@ fn validate_ioctl(
 }
 
 async fn async_ioctl(
-    fd: OwnedFd,
+    fd: SharedFd,
     cmd: u32,
     in_data: Vec<u8>,
     out_len: usize,
@@ -5148,6 +5293,87 @@ mod tests {
             .unwrap_err();
         assert_eq!(libc::c_int::from(missing_err), libc::ENOENT);
 
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn backing_side_unlink_falls_back_to_open_descriptor_for_setattr_and_xattr() {
+        let (directory, fs) = getattr_test_fs("backing-unlink");
+        let file = fs
+            .create(
+                1,
+                "file".into(),
+                0o644,
+                0,
+                libc::O_CREAT | libc::O_RDWR,
+                Uid::current().as_raw(),
+                Gid::current().as_raw(),
+            )
+            .await
+            .unwrap();
+        let ino = file.attr.ino.0;
+        let xattr_supported = match fs
+            .setxattr(ino, OsString::from("user.k"), b"v1".to_vec(), 0, 0)
+            .await
+        {
+            Ok(()) => true,
+            Err(Error::Sys(Errno::EOPNOTSUPP)) => false,
+            Err(err) => panic!("unexpected setxattr error: {:?}", err),
+        };
+
+        // Bypass HookFs::unlink and delete the backing file directly.
+        std::fs::remove_file(directory.join("file")).unwrap();
+
+        let attr = fs
+            .setattr(
+                ino,
+                Some(0o600),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .attr;
+        assert_eq!(attr.perm, 0o600);
+        assert_eq!(attr.nlink, 0);
+
+        if xattr_supported {
+            assert!(matches!(
+                fs.getxattr(ino, OsString::from("user.k"), 16)
+                    .await
+                    .unwrap(),
+                Xattr::Data { data } if data == b"v1"
+            ));
+            fs.setxattr(ino, OsString::from("user.k2"), b"v2".to_vec(), 0, 0)
+                .await
+                .unwrap();
+            let listed = fs.listxattr(ino, 256).await.unwrap();
+            let Xattr::Data { data: listed_bytes } = listed else {
+                panic!("expected Xattr::Data");
+            };
+            let names: Vec<&[u8]> = listed_bytes
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .collect();
+            assert!(names.contains(&b"user.k".as_slice()));
+            assert!(names.contains(&b"user.k2".as_slice()));
+            fs.removexattr(ino, OsString::from("user.k")).await.unwrap();
+            assert!(matches!(
+                fs.getxattr(ino, OsString::from("user.k"), 16).await,
+                Err(Error::Sys(Errno::ENODATA))
+            ));
+        }
+
+        fs.release(ino, file.fh, 0, None, false).await.unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

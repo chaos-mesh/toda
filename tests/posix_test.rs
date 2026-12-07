@@ -1013,6 +1013,147 @@ fn unlinked_open_file_and_dir_operations_never_return_efault() {
     drop(xattr_file);
 }
 
+#[test]
+fn open_handle_ops_succeed_when_fd_table_is_full_and_after_backing_unlink() {
+    use std::ffi::CString;
+    use std::os::fd::AsFd;
+
+    struct FdLimitExhaustGuard {
+        original: libc::rlimit,
+        fillers: Vec<OwnedFd>,
+    }
+
+    impl Drop for FdLimitExhaustGuard {
+        fn drop(&mut self) {
+            self.fillers.clear();
+            let ret = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.original) };
+            assert_eq!(ret, 0, "failed to restore RLIMIT_NOFILE");
+        }
+    }
+
+    let (test_path, _session) =
+        init("open_handle_ops_succeed_when_fd_table_is_full_and_after_backing_unlink");
+    let backend_dir: PathBuf = [
+        "/tmp/test_mnt_backend",
+        "open_handle_ops_succeed_when_fd_table_is_full_and_after_backing_unlink",
+    ]
+    .iter()
+    .collect();
+
+    // 1. Open file and directory before exhausting process file descriptors.
+    let file_path = test_path.join("open_file");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&file_path)
+        .unwrap();
+    file.write_all(b"abcdef").unwrap();
+
+    let dir_path = test_path.join("open_dir");
+    std::fs::create_dir(&dir_path).unwrap();
+    let dir_fd = fcntl::open(
+        &dir_path,
+        fcntl::OFlag::O_RDONLY | fcntl::OFlag::O_DIRECTORY,
+        stat::Mode::empty(),
+    )
+    .unwrap();
+
+    let mut original = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut original) },
+        0
+    );
+    let max_fd = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(64);
+    let tight_soft = (max_fd + 16).min(original.rlim_cur);
+    let tight = libc::rlimit {
+        rlim_cur: tight_soft,
+        rlim_max: original.rlim_max,
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &tight) }, 0);
+    let mut guard = FdLimitExhaustGuard {
+        original,
+        fillers: Vec::new(),
+    };
+    loop {
+        match unistd::dup(file.as_fd()) {
+            Ok(fd) => guard.fillers.push(fd),
+            Err(nix::errno::Errno::EMFILE) => break,
+            Err(err) => panic!("unexpected dup error while filling fd table: {:?}", err),
+        }
+    }
+    assert_eq!(
+        unistd::dup(file.as_fd()).unwrap_err(),
+        nix::errno::Errno::EMFILE
+    );
+
+    // Operations on already-open handles must not need extra fds (no EMFILE).
+    assert!(std::fs::metadata(&dir_path).unwrap().is_dir());
+    let dir_st = stat::fstat(&dir_fd).unwrap();
+    assert_eq!(dir_st.st_mode & libc::S_IFMT, libc::S_IFDIR);
+    unistd::ftruncate(&file, 4).unwrap();
+    assert_eq!(stat::fstat(&file).unwrap().st_size, 4);
+    stat::fchmod(&file, stat::Mode::from_bits_truncate(0o600)).unwrap();
+    assert_eq!(stat::fstat(&file).unwrap().st_mode & 0o777, 0o600);
+    unistd::fsync(&dir_fd).unwrap();
+
+    drop(guard);
+    drop(file);
+    drop(dir_fd);
+
+    // 2. Bypass FUSE to unlink a backing file while open: fchmod and f*xattr still succeed.
+    let backing_visible = test_path.join("backing_unlinked");
+    let backing_real = backend_dir.join("backing_unlinked");
+    let backing_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&backing_visible)
+        .unwrap();
+    let key_name = CString::new("user.backing").unwrap();
+    let val = b"survives";
+    let xattr_supported = unsafe {
+        libc::fsetxattr(
+            backing_file.as_raw_fd(),
+            key_name.as_ptr(),
+            val.as_ptr() as *const libc::c_void,
+            val.len(),
+            0,
+        )
+    } == 0;
+
+    std::fs::remove_file(&backing_real).unwrap();
+
+    stat::fchmod(&backing_file, stat::Mode::from_bits_truncate(0o600)).unwrap();
+    let st = stat::fstat(&backing_file).unwrap();
+    assert_eq!(st.st_mode & 0o777, 0o600);
+    assert_eq!(st.st_nlink, 0);
+
+    if xattr_supported {
+        let mut buf = [0u8; 32];
+        let len = unsafe {
+            libc::fgetxattr(
+                backing_file.as_raw_fd(),
+                key_name.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        assert_eq!(len, val.len() as isize);
+        assert_eq!(&buf[..len as usize], val);
+    }
+    drop(backing_file);
+}
+
 // func RenameOpenDir(t *testing.T, mnt string) {
 // 	if err := os.Mkdir(mnt+"/dir1", 0755); err != nil {
 // 		t.Fatalf("Mkdir: %v", err)
