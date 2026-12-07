@@ -848,6 +848,171 @@ fn forget_preserves_surviving_hard_link_file_handle() {
     assert_eq!(handle_a, handle_b);
 }
 
+#[test]
+fn unlinked_open_file_and_dir_operations_never_return_efault() {
+    use std::ffi::CString;
+
+    let (test_path, _session) = init("unlinked_open_file_and_dir_operations_never_return_efault");
+
+    // 1. Unlinked open regular file: ftruncate, fchmod, futimens, fstat, fstatfs all succeed.
+    let tmp_path = test_path.join("tmp");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_path)
+        .unwrap();
+    file.write_all(b"hello world").unwrap();
+    unistd::unlink(&tmp_path).unwrap();
+
+    unistd::ftruncate(&file, 5).unwrap();
+    stat::fchmod(&file, stat::Mode::from_bits_truncate(0o600)).unwrap();
+    let times = [
+        libc::timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 0,
+        },
+    ];
+    assert_eq!(
+        unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) },
+        0,
+        "futimens failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let st = stat::fstat(&file).unwrap();
+    assert_eq!(st.st_size, 5);
+    assert_eq!(st.st_mode & 0o777, 0o600);
+    assert_eq!(st.st_nlink, 0);
+    assert_eq!(st.st_mtime, 1_700_000_000);
+    nix::sys::statfs::fstatfs(&file).unwrap();
+    drop(file);
+
+    // 2. Rename-overwritten open file: ftruncate modifies the old inode, leaving replacement intact.
+    let src_path = test_path.join("src");
+    let dst_path = test_path.join("dst");
+    write(&src_path, "replacement").unwrap();
+    write(&dst_path, "old content").unwrap();
+    let dst_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&dst_path)
+        .unwrap();
+    std::fs::rename(&src_path, &dst_path).unwrap();
+    unistd::ftruncate(&dst_file, 3).unwrap();
+    let old_st = stat::fstat(&dst_file).unwrap();
+    assert_eq!(old_st.st_size, 3);
+    assert_eq!(old_st.st_nlink, 0);
+    assert_eq!(read_to_string(&dst_path).unwrap(), "replacement");
+    drop(dst_file);
+
+    // 3. Unlinked open directory: fstat, fchmod, fsync, fstatfs succeed; child creation returns ENOENT.
+    let dir_path = test_path.join("dir");
+    std::fs::create_dir(&dir_path).unwrap();
+    let dir_fd = fcntl::open(
+        &dir_path,
+        fcntl::OFlag::O_RDONLY | fcntl::OFlag::O_DIRECTORY,
+        stat::Mode::empty(),
+    )
+    .unwrap();
+    std::fs::remove_dir(&dir_path).unwrap();
+
+    let dir_st = stat::fstat(&dir_fd).unwrap();
+    assert_eq!(dir_st.st_mode & libc::S_IFMT, libc::S_IFDIR);
+    assert_eq!(dir_st.st_nlink, 0);
+    stat::fchmod(&dir_fd, stat::Mode::from_bits_truncate(0o700)).unwrap();
+    let dir_st = stat::fstat(&dir_fd).unwrap();
+    assert_eq!(dir_st.st_mode & 0o777, 0o700);
+    unistd::fsync(&dir_fd).unwrap();
+    nix::sys::statfs::fstatfs(&dir_fd).unwrap();
+    let err = fcntl::openat(
+        &dir_fd,
+        "child",
+        fcntl::OFlag::O_CREAT | fcntl::OFlag::O_RDWR,
+        stat::Mode::from_bits_truncate(0o644),
+    )
+    .unwrap_err();
+    assert_eq!(err, nix::errno::Errno::ENOENT);
+    drop(dir_fd);
+
+    // 4. Empty xattr values and xattr operations on an unlinked open file never return EFAULT.
+    let xattr_path = test_path.join("xattr_file");
+    let xattr_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&xattr_path)
+        .unwrap();
+    let empty_name = CString::new("user.empty").unwrap();
+    let key_name = CString::new("user.key").unwrap();
+    let ret = unsafe {
+        libc::fsetxattr(
+            xattr_file.as_raw_fd(),
+            empty_name.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+        )
+    };
+    if ret == 0 {
+        let val = b"payload";
+        assert_eq!(
+            unsafe {
+                libc::fsetxattr(
+                    xattr_file.as_raw_fd(),
+                    key_name.as_ptr(),
+                    val.as_ptr() as *const libc::c_void,
+                    val.len(),
+                    0,
+                )
+            },
+            0
+        );
+        unistd::unlink(&xattr_path).unwrap();
+
+        let mut buf = [0u8; 32];
+        let len = unsafe {
+            libc::fgetxattr(
+                xattr_file.as_raw_fd(),
+                key_name.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        assert_eq!(len, val.len() as isize);
+        assert_eq!(&buf[..len as usize], val);
+
+        let mut list_buf = [0u8; 256];
+        let list_len = unsafe {
+            libc::flistxattr(
+                xattr_file.as_raw_fd(),
+                list_buf.as_mut_ptr() as *mut libc::c_char,
+                list_buf.len(),
+            )
+        };
+        assert!(list_len > 0);
+        let names: Vec<&[u8]> = list_buf[..list_len as usize]
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(names.contains(&b"user.empty".as_slice()));
+        assert!(names.contains(&b"user.key".as_slice()));
+
+        assert_eq!(
+            unsafe { libc::fremovexattr(xattr_file.as_raw_fd(), key_name.as_ptr()) },
+            0
+        );
+    } else {
+        assert_eq!(nix::errno::Errno::last(), nix::errno::Errno::EOPNOTSUPP);
+    }
+    drop(xattr_file);
+}
+
 // func RenameOpenDir(t *testing.T, mnt string) {
 // 	if err := os.Mkdir(mnt+"/dir1", 0755); err != nil {
 // 		t.Fatalf("Mkdir: %v", err)
