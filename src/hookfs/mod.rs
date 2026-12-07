@@ -863,9 +863,6 @@ struct SharedDir {
     raw_fd: RawFd,
 }
 
-unsafe impl Send for SharedDir {}
-unsafe impl Sync for SharedDir {}
-
 impl SharedDir {
     fn new(dir: dir::Dir) -> Self {
         let raw_fd = dir.as_raw_fd();
