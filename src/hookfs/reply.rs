@@ -332,7 +332,23 @@ mod tests {
         );
         assert_eq!(
             fuse_errno(HookFsError::InodeNotFound { inode: 9 }).code(),
-            libc::EFAULT
+            libc::ENOENT
+        );
+        assert_eq!(
+            fuse_errno(HookFsError::FhNotFound { fh: 3 }).code(),
+            libc::EBADF
+        );
+        assert_eq!(fuse_errno(HookFsError::UnknownError).code(), libc::EIO);
+        assert_eq!(
+            fuse_errno(HookFsError::from(std::io::Error::from_raw_os_error(
+                libc::EACCES
+            )))
+            .code(),
+            libc::EACCES
+        );
+        assert_eq!(
+            fuse_errno(HookFsError::from(std::io::Error::other("synthetic"))).code(),
+            libc::EIO
         );
         assert_eq!(
             fuse_errno(HookFsError::Sys(Errno::UnknownErrno)).code(),

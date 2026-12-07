@@ -48,6 +48,12 @@ impl From<std::ffi::NulError> for HookFsError {
 
 impl From<std::io::Error> for HookFsError {
     fn from(err: std::io::Error) -> HookFsError {
+        if let Some(raw) = err.raw_os_error() {
+            let errno = Errno::from_raw(raw);
+            if errno != Errno::UnknownErrno {
+                return HookFsError::Sys(errno);
+            }
+        }
         error!("unknown error {:?}", err);
         HookFsError::UnknownError
     }
@@ -66,11 +72,11 @@ impl From<HookFsError> for libc::c_int {
 
         match err {
             Sys(errno) => errno as i32,
-            InodeNotFound { inode: _ } => libc::EFAULT,
-            FhNotFound { fh: _ } => libc::EFAULT,
+            InodeNotFound { inode: _ } => libc::ENOENT,
+            FhNotFound { fh: _ } => libc::EBADF,
             UnknownFileType => libc::EINVAL,
             InvalidStr => libc::EINVAL,
-            _ => libc::EFAULT,
+            StripPrefixError(_) | UnknownError => libc::EIO,
         }
     }
 }
