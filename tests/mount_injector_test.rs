@@ -252,6 +252,294 @@ fn verify_symlinked_mount_rule(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Linux CAP_SYS_ADMIN, unshare, and /dev/fuse in a disposable environment"]
+fn submount_same_inode_keeps_open_file_readable() -> Result<()> {
+    in_mount_namespace(
+        "submount_same_inode_keeps_open_file_readable",
+        verify_submount_inode_isolation,
+    )
+}
+
+fn verify_submount_inode_isolation(root: &Path) -> Result<()> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::{DirEntryExt, FileExt};
+
+    let target = root.join("target");
+    let src1 = root.join("src1");
+    let src2 = root.join("src2");
+    for dir in [&target, &src1, &src2] {
+        fs::create_dir(dir)?;
+        mount::<str, _, str, str>(Some("tmpfs"), dir, Some("tmpfs"), MsFlags::empty(), None)?;
+    }
+
+    // Repro 2a fixture: direct tmpfs submounts whose roots both have backing st_ino == 1.
+    let direct_sub1 = target.join("direct_sub1");
+    let direct_sub2 = target.join("direct_sub2");
+    for dir in [&direct_sub1, &direct_sub2] {
+        fs::create_dir(dir)?;
+        mount::<str, _, str, str>(Some("tmpfs"), dir, Some("tmpfs"), MsFlags::empty(), None)?;
+    }
+    fs::write(direct_sub1.join("d1.txt"), b"direct-1")?;
+    fs::write(direct_sub2.join("d2.txt"), b"direct-2")?;
+
+    // Repro 2b fixture: non-root bind submounts whose directory inos differ, while f1/f2 collide.
+    fs::create_dir(src1.join("d1"))?;
+    fs::write(src1.join("pad"), b"")?;
+    fs::write(src1.join("d1/f1"), b"from-sub1")?;
+
+    fs::write(src2.join("pad"), b"")?;
+    fs::create_dir(src2.join("d2"))?;
+    fs::write(src2.join("d2/f2"), b"from-sub2")?;
+
+    let sub1 = target.join("sub1");
+    let sub2 = target.join("sub2");
+    fs::create_dir(&sub1)?;
+    fs::create_dir(&sub2)?;
+    mount::<_, _, str, str>(Some(&src1.join("d1")), &sub1, None, MsFlags::MS_BIND, None)?;
+    mount::<_, _, str, str>(Some(&src2.join("d2")), &sub2, None, MsFlags::MS_BIND, None)?;
+
+    let backing_f1 = fs::metadata(sub1.join("f1"))?;
+    let backing_f2 = fs::metadata(sub2.join("f2"))?;
+    assert_eq!(backing_f1.ino(), backing_f2.ino());
+    assert_ne!(backing_f1.dev(), backing_f2.dev());
+
+    let original_mount_id = mount_at(&target)?.expect("tmpfs is mounted").mnt_id;
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_toda"))
+            .arg("--path")
+            .arg(&target)
+            .arg("--mount-only")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let get_status = json!({"jsonrpc": "2.0", "method": "get_status", "params": [""], "id": 1});
+    writeln!(child.0.stdin.as_mut().unwrap(), "{}", get_status)?;
+    let mut response = String::new();
+    BufReader::new(child.0.stdout.as_mut().unwrap()).read_line(&mut response)?;
+    let response: Value = serde_json::from_str(&response)?;
+    assert_eq!(response["result"], "ok", "get_status returned {}", response);
+
+    // First readdir on submounts (before any LOOKUP/stat on f1/f2) must already return stable virtual d_ino.
+    let sub1_first: Vec<_> = fs::read_dir(&sub1)?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+    let sub2_first: Vec<_> = fs::read_dir(&sub2)?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(sub1_first.len(), 1);
+    assert_eq!(sub2_first.len(), 1);
+    assert_eq!(sub1_first[0].0, std::ffi::OsString::from("f1"));
+    assert_eq!(sub2_first[0].0, std::ffi::OsString::from("f2"));
+    assert_ne!(sub1_first[0].1, sub2_first[0].1);
+
+    // Check direct tmpfs submounts (backing root st_ino == 1) and nested directory . / .. d_ino.
+    let nested = direct_sub1.join("nested");
+    fs::create_dir(&nested)?;
+    let direct_sub1_ino = fs::metadata(&direct_sub1)?.ino();
+    let nested_ino = fs::metadata(&nested)?.ino();
+    let mut nested_dir = nix::dir::Dir::open(
+        &nested,
+        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY,
+        nix::sys::stat::Mode::empty(),
+    )?;
+    let mut dot_ino = None;
+    let mut dotdot_ino = None;
+    for entry in nested_dir.iter() {
+        let entry = entry?;
+        match entry.file_name().to_bytes() {
+            b"." => dot_ino = Some(entry.ino()),
+            b".." => dotdot_ino = Some(entry.ino()),
+            _ => {}
+        }
+    }
+    drop(nested_dir);
+    assert_eq!(dot_ino, Some(nested_ino));
+    assert_eq!(dotdot_ino, Some(direct_sub1_ino));
+
+    let d1_file = fs::File::open(direct_sub1.join("d1.txt"))?;
+    let mut buf = [0u8; 16];
+    let n = d1_file.read_at(&mut buf, 0)?;
+    assert_eq!(&buf[..n], b"direct-1");
+    assert_eq!(fs::read(direct_sub2.join("d2.txt"))?, b"direct-2");
+    let n = d1_file.read_at(&mut buf, 0)?;
+    assert_eq!(&buf[..n], b"direct-1");
+    assert_eq!(d1_file.metadata()?.len(), 8);
+    nix::unistd::close(OwnedFd::from(d1_file))?;
+
+    // Check bind-mounted submounts where f1 and f2 share backing st_ino on distinct st_devs.
+    let f1_file = fs::File::open(sub1.join("f1"))?;
+    let f1_fuse_ino = f1_file.metadata()?.ino();
+    assert_eq!(f1_fuse_ino, sub1_first[0].1);
+    let n = f1_file.read_at(&mut buf, 0)?;
+    assert_eq!(&buf[..n], b"from-sub1");
+
+    let f2_meta = fs::metadata(sub2.join("f2"))?;
+    assert_eq!(f2_meta.ino(), sub2_first[0].1);
+    assert_ne!(f2_meta.ino(), f1_fuse_ino);
+    assert_eq!(fs::read(sub2.join("f2"))?, b"from-sub2");
+
+    // Lookup of f2 must not invalidate f1's open inode/fd.
+    let n = f1_file.read_at(&mut buf, 0)?;
+    assert_eq!(&buf[..n], b"from-sub1");
+    let f1_meta_after = f1_file.metadata()?;
+    assert_eq!(f1_meta_after.ino(), f1_fuse_ino);
+    assert_eq!(f1_meta_after.len(), 9);
+    nix::unistd::close(OwnedFd::from(f1_file))?;
+
+    // Second readdir after stat/open must return the exact same d_ino as the first readdir.
+    let sub1_second: Vec<_> = fs::read_dir(&sub1)?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(sub1_second, sub1_first);
+
+    kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            assert!(status.success(), "toda exited with {}", status);
+            break;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "toda did not exit after SIGTERM");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        mount_at(&target)?.map(|m| m.mnt_id),
+        Some(original_mount_id)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux CAP_SYS_ADMIN, unshare, and /dev/fuse in a disposable environment"]
+fn overlayfs_xino_off_readdir_matches_stat_inode() -> Result<()> {
+    in_mount_namespace(
+        "overlayfs_xino_off_readdir_matches_stat_inode",
+        verify_overlayfs_xino_off_readdir_matches_stat,
+    )
+}
+
+fn verify_overlayfs_xino_off_readdir_matches_stat(root: &Path) -> Result<()> {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::os::unix::fs::DirEntryExt;
+
+    let lower_fs = root.join("lower_fs");
+    let upper_fs = root.join("upper_fs");
+    let target = root.join("target");
+    for dir in [&lower_fs, &upper_fs, &target] {
+        fs::create_dir(dir)?;
+    }
+    for dir in [&lower_fs, &upper_fs] {
+        mount::<str, _, str, str>(Some("tmpfs"), dir, Some("tmpfs"), MsFlags::empty(), None)
+            .with_context(|| format!("mount tmpfs on {}", dir.display()))?;
+    }
+
+    let lower = lower_fs.join("lower");
+    let upper = upper_fs.join("upper");
+    let work = upper_fs.join("work");
+    for dir in [&lower, &upper, &work] {
+        fs::create_dir(dir)?;
+    }
+    fs::write(lower.join("lower.txt"), b"from-lower")?;
+    fs::create_dir(lower.join("subdir"))?;
+    fs::write(lower.join("subdir/nested.txt"), b"from-nested")?;
+    fs::write(upper.join("upper.txt"), b"from-upper")?;
+
+    let opts = format!(
+        "lowerdir={},upperdir={},workdir={},xino=off",
+        lower.display(),
+        upper.display(),
+        work.display()
+    );
+    mount::<str, _, str, str>(
+        Some("overlay"),
+        &target,
+        Some("overlay"),
+        MsFlags::empty(),
+        Some(opts.as_str()),
+    )
+    .context("mount overlayfs with xino=off across distinct filesystems")?;
+
+    let overlay_dev = fs::metadata(&target)?.dev();
+    let lower_file_dev = fs::metadata(target.join("lower.txt"))?.dev();
+    let upper_file_dev = fs::metadata(target.join("upper.txt"))?.dev();
+    assert_ne!(overlay_dev, lower_file_dev);
+    assert_ne!(overlay_dev, upper_file_dev);
+    assert_eq!(fs::metadata(target.join("subdir"))?.dev(), overlay_dev);
+
+    let original_mount_id = mount_at(&target)?.expect("overlay is mounted").mnt_id;
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_toda"))
+            .arg("--path")
+            .arg(&target)
+            .arg("--mount-only")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let get_status = json!({"jsonrpc": "2.0", "method": "get_status", "params": [""], "id": 1});
+    writeln!(child.0.stdin.as_mut().unwrap(), "{}", get_status)?;
+    let mut response = String::new();
+    BufReader::new(child.0.stdout.as_mut().unwrap()).read_line(&mut response)?;
+    let response: Value = serde_json::from_str(&response)?;
+    assert_eq!(response["result"], "ok", "get_status returned {}", response);
+
+    // First readdir before any LOOKUP/stat on entries must match subsequent stat st_ino.
+    let first_root: HashMap<OsString, u64> = fs::read_dir(&target)?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+    let first_subdir: HashMap<OsString, u64> = fs::read_dir(target.join("subdir"))?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+
+    for name in ["lower.txt", "upper.txt", "subdir"] {
+        let stat_ino = fs::metadata(target.join(name))?.ino();
+        assert_eq!(
+            first_root.get(&OsString::from(name)).copied(),
+            Some(stat_ino),
+            "readdir d_ino and stat st_ino diverged for {}",
+            name
+        );
+    }
+    let nested_stat_ino = fs::metadata(target.join("subdir/nested.txt"))?.ino();
+    assert_eq!(
+        first_subdir.get(&OsString::from("nested.txt")).copied(),
+        Some(nested_stat_ino),
+        "readdir d_ino and stat st_ino diverged for subdir/nested.txt"
+    );
+
+    // Second readdir after stat must remain identical, and file contents must remain readable.
+    let second_root: HashMap<OsString, u64> = fs::read_dir(&target)?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+    let second_subdir: HashMap<OsString, u64> = fs::read_dir(target.join("subdir"))?
+        .map(|e| e.map(|entry| (entry.file_name(), entry.ino())))
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(second_root, first_root);
+    assert_eq!(second_subdir, first_subdir);
+    assert_eq!(fs::read(target.join("lower.txt"))?, b"from-lower");
+    assert_eq!(fs::read(target.join("upper.txt"))?, b"from-upper");
+    assert_eq!(fs::read(target.join("subdir/nested.txt"))?, b"from-nested");
+
+    kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            assert!(status.success(), "toda exited with {}", status);
+            break;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "toda did not exit after SIGTERM");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        mount_at(&target)?.map(|m| m.mnt_id),
+        Some(original_mount_id)
+    );
+    Ok(())
+}
+
 struct KillOnDrop(Child);
 
 impl Drop for KillOnDrop {
