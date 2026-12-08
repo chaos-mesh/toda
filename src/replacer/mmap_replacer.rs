@@ -118,6 +118,28 @@ impl MappingChange {
         Ok(())
     }
 
+    pub fn is_private(&self) -> bool {
+        self.flags == libc::MAP_PRIVATE
+    }
+
+    fn close_staged_fd(&mut self, process: &mut TracedProcess, fd: u64) -> Result<()> {
+        match process.close(fd) {
+            Ok(()) => {
+                self.file = None;
+                Ok(())
+            }
+            Err(err) => {
+                // Linux always releases the descriptor once close(2) executes, even if it
+                // reports an I/O error such as EIO from flush. Clear ownership so rollback
+                // does not retry close() and fail with EBADF.
+                if err.downcast_ref::<std::io::Error>().is_some() {
+                    self.file = None;
+                }
+                Err(err)
+            }
+        }
+    }
+
     fn map_stage(
         &mut self,
         process: &mut TracedProcess,
@@ -131,12 +153,16 @@ impl MappingChange {
             stage: addr,
             backup: Some(backup),
         };
-        process.close(fd)?;
-        self.file = None;
+        self.close_staged_fd(process, fd)?;
         Ok(addr)
     }
 
-    pub fn stage(&mut self, process: &mut TracedProcess, page: u64, pagemap: &File) -> Result<()> {
+    pub fn stage(
+        &mut self,
+        process: &mut TracedProcess,
+        page: u64,
+        pagemap: Option<&File>,
+    ) -> Result<()> {
         if !matches!(self.state, MappingState::Planned) {
             return Ok(());
         }
@@ -158,6 +184,7 @@ impl MappingChange {
 
         if self.flags == libc::MAP_PRIVATE {
             const CHUNK_PAGES: usize = 4096;
+            let pagemap = pagemap.context("pagemap file is unavailable for private mapping")?;
             let total_pages = (self.length / page) as usize;
             let mut entries = vec![0u8; total_pages.min(CHUNK_PAGES) * 8];
             let mut bytes = Vec::new();

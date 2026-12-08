@@ -24,7 +24,6 @@ struct ProcessReplacement {
     fds: Vec<FdChange>,
     cwd: Option<CwdChange>,
     mappings: Vec<MappingChange>,
-    pagemap: Option<File>,
     prepared: bool,
 }
 
@@ -94,7 +93,6 @@ impl UnionReplacer {
                     fds: Vec::new(),
                     cwd: None,
                     mappings: Vec::new(),
-                    pagemap: None,
                     prepared: false,
                 });
                 return Err(error)
@@ -105,7 +103,6 @@ impl UnionReplacer {
                 fds: Vec::new(),
                 cwd: None,
                 mappings: Vec::new(),
-                pagemap: None,
                 prepared: false,
             });
             let plan = self.processes.last_mut().unwrap();
@@ -160,7 +157,8 @@ impl UnionReplacer {
                 }
             }
             if !plan.mappings.is_empty() {
-                plan.pagemap = Some(File::open(format!("/proc/{}/pagemap", process.pid))?);
+                // Verify pagemap accessibility during prepare without retaining an open FD per process.
+                let _ = File::open(format!("/proc/{}/pagemap", process.pid))?;
             }
             let excluded: Vec<_> = plan
                 .mappings
@@ -259,10 +257,15 @@ impl Replacer for UnionReplacer {
             if let Some(cwd) = &mut plan.cwd {
                 cwd.stage(&mut plan.process)?;
             }
-            if let Some(pagemap) = &plan.pagemap {
+            if !plan.mappings.is_empty() {
+                let pagemap = if plan.mappings.iter().any(MappingChange::is_private) {
+                    Some(File::open(format!("/proc/{}/pagemap", plan.process.pid))?)
+                } else {
+                    None
+                };
                 let page = page_size();
                 for map in &mut plan.mappings {
-                    map.stage(&mut plan.process, page, pagemap)?;
+                    map.stage(&mut plan.process, page, pagemap.as_ref())?;
                 }
             }
         }

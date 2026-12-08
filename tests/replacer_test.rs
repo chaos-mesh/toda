@@ -431,7 +431,7 @@ fn env_count(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn run_many_refs_helper(dir_a: &Path) -> Result<()> {
+fn run_many_refs_helper(dir_a: &Path, dir_b: &Path) -> Result<()> {
     let page = page_size();
     let num_fds = env_count("TODA_BENCH_FDS", 128);
     let num_mmaps = env_count("TODA_BENCH_MMAPS", 256);
@@ -490,6 +490,10 @@ fn run_many_refs_helper(dir_a: &Path) -> Result<()> {
         );
     }
 
+    let self_maps = fs::read_to_string("/proc/self/maps")?;
+    let expected_cow_path = dir_b.join("map-1.bin");
+    let expected_cow_path_str = expected_cow_path.to_string_lossy();
+
     for (i, &(addr, cow_ro)) in maps.iter().enumerate() {
         let byte = unsafe { *addr.cast::<u8>() };
         let expected = if cow_ro { b'C' } else { b'B' };
@@ -499,6 +503,34 @@ fn run_many_refs_helper(dir_a: &Path) -> Result<()> {
             expected as char,
             byte as char
         );
+        if cow_ro {
+            let addr_val = addr as usize;
+            let matched = self_maps.lines().find(|entry| {
+                let Some(range) = entry.split_whitespace().next() else {
+                    return false;
+                };
+                let Some((start, end)) = range.split_once('-') else {
+                    return false;
+                };
+                let (Ok(s), Ok(e)) = (
+                    usize::from_str_radix(start, 16),
+                    usize::from_str_radix(end, 16),
+                ) else {
+                    return false;
+                };
+                addr_val >= s && addr_val < e
+            });
+            let entry = matched.context("dirty COW mapping not found in /proc/self/maps")?;
+            let perms = entry.split_whitespace().nth(1).unwrap_or("");
+            ensure!(
+                perms == "r--p",
+                "dirty COW mapping permissions were not restored to r--p: {entry}"
+            );
+            ensure!(
+                entry.ends_with(expected_cow_path_str.as_ref()),
+                "dirty COW mapping backing file was not replaced with {expected_cow_path_str}: {entry}"
+            );
+        }
     }
 
     for &(addr, _) in &maps {
@@ -515,7 +547,8 @@ fn run_many_refs_helper(dir_a: &Path) -> Result<()> {
 fn many_fds_and_mappings_replace_correctly() -> Result<()> {
     if std::env::var(HELPER_MODE_ENV).as_deref() == Ok("many_refs") {
         let dir_a = PathBuf::from(std::env::var_os(HELPER_DIR_A_ENV).unwrap());
-        return run_many_refs_helper(&dir_a);
+        let dir_b = PathBuf::from(std::env::var_os(HELPER_DIR_B_ENV).unwrap());
+        return run_many_refs_helper(&dir_a, &dir_b);
     }
 
     let page = page_size();
@@ -548,12 +581,14 @@ fn many_fds_and_mappings_replace_correctly() -> Result<()> {
     read_marker_line(&mut reader, "__TODA_READY__")?;
 
     let fd_count_before = fs::read_dir(format!("/proc/{}/fd", child.id()))?.count();
+    let mut fd_count_pre_commit = 0usize;
 
     let started = std::time::Instant::now();
     let mut replacer = UnionReplacer::default();
     let result = (|| -> Result<()> {
         replacer.prepare(&dir_a, &dir_b)?;
         replacer.run()?;
+        fd_count_pre_commit = fs::read_dir(format!("/proc/{}/fd", child.id()))?.count();
         replacer.commit()?;
         replacer.release()?;
         Ok(())
@@ -569,6 +604,14 @@ fn many_fds_and_mappings_replace_correctly() -> Result<()> {
     eprintln!(
         "replaced {num_fds} fds + {num_mmaps} mmaps in {:.3}s",
         elapsed.as_secs_f64()
+    );
+
+    // Before commit cleanup, only the per-FD backup and replacement descriptors (2 * num_fds)
+    // should be open; mapping FDs must have been closed immediately after staging each mapping.
+    let expected_pre_commit = fd_count_before + 2 * num_fds;
+    ensure!(
+        fd_count_pre_commit <= expected_pre_commit,
+        "mapping FDs were retained until commit: before={fd_count_before}, pre_commit={fd_count_pre_commit}, expected<={expected_pre_commit}"
     );
 
     let fd_count_after = fs::read_dir(format!("/proc/{}/fd", child.id()))?.count();
