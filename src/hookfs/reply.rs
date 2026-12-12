@@ -19,6 +19,7 @@ pub enum Reply<'a> {
     Create(&'a mut Create),
     _Lock(&'a mut Lock),
     Xattr(&'a mut Xattr),
+    Ioctl(&'a mut Ioctl),
 }
 
 #[derive(Debug)]
@@ -159,6 +160,18 @@ impl Xattr {
     }
 }
 
+#[derive(Debug)]
+pub struct Ioctl {
+    pub result: i32,
+    pub data: Vec<u8>,
+}
+
+impl Ioctl {
+    pub fn new(result: i32, data: Vec<u8>) -> Self {
+        Self { result, data }
+    }
+}
+
 pub trait FsReply<T: Debug>: Sized {
     fn reply_ok(self, item: T);
     fn reply_err(self, err: fuser::Errno);
@@ -287,6 +300,15 @@ impl FsReply<()> for ReplyEmpty {
     }
 }
 
+impl FsReply<Ioctl> for ReplyIoctl {
+    fn reply_ok(self, item: Ioctl) {
+        self.ioctl(item.result, item.data.as_slice());
+    }
+    fn reply_err(self, err: fuser::Errno) {
+        self.error(err);
+    }
+}
+
 pub(super) fn fuse_errno(err: HookFsError) -> fuser::Errno {
     let errno = libc::c_int::from(err);
     if errno <= 0 {
@@ -310,7 +332,23 @@ mod tests {
         );
         assert_eq!(
             fuse_errno(HookFsError::InodeNotFound { inode: 9 }).code(),
-            libc::EFAULT
+            libc::ENOENT
+        );
+        assert_eq!(
+            fuse_errno(HookFsError::FhNotFound { fh: 3 }).code(),
+            libc::EBADF
+        );
+        assert_eq!(fuse_errno(HookFsError::UnknownError).code(), libc::EIO);
+        assert_eq!(
+            fuse_errno(HookFsError::from(std::io::Error::from_raw_os_error(
+                libc::EACCES
+            )))
+            .code(),
+            libc::EACCES
+        );
+        assert_eq!(
+            fuse_errno(HookFsError::from(std::io::Error::other("synthetic"))).code(),
+            libc::EIO
         );
         assert_eq!(
             fuse_errno(HookFsError::Sys(Errno::UnknownErrno)).code(),

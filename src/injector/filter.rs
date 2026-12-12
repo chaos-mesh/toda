@@ -11,7 +11,7 @@ use super::injector_config::FilterConfig;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct Method: u32 {
+    pub struct Method: u64 {
         const LOOKUP = 1;
         const FORGET = 1<<1;
         const GETATTR = 1<<2;
@@ -44,6 +44,7 @@ bitflags! {
         const GETLK = 1<<29;
         const SETLK = 1<<30;
         const BMAP = 1<<31;
+        const IOCTL = 1<<32;
     }
 }
 
@@ -82,6 +83,7 @@ impl TryFrom<&str> for Method {
             "getlk" => Ok(Method::GETLK),
             "setlk" => Ok(Method::SETLK),
             "bmap" => Ok(Method::BMAP),
+            "ioctl" => Ok(Method::IOCTL),
             _ => Err(anyhow!("")),
         }
     }
@@ -145,5 +147,36 @@ impl Filter {
         trace!("probability: {}", match_probability);
 
         match_path && match_method && match_probability
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ioctl_method_parses_case_insensitively_and_matches_filters() {
+        assert_eq!(Method::try_from("ioctl").unwrap(), Method::IOCTL);
+        assert_eq!(Method::try_from("IOCTL").unwrap(), Method::IOCTL);
+        assert!(Method::all().contains(Method::IOCTL));
+
+        let ioctl_only = Filter::build(FilterConfig {
+            path: None,
+            methods: Some(vec!["IOCTL".to_string()]),
+            percent: 100,
+        })
+        .unwrap();
+        assert!(ioctl_only.filter(&Method::IOCTL, Path::new("/tmp/file")));
+        assert!(!ioctl_only.filter(&Method::READ, Path::new("/tmp/file")));
+
+        for methods in [None, Some(Vec::new())] {
+            let all_methods = Filter::build(FilterConfig {
+                path: None,
+                methods,
+                percent: 100,
+            })
+            .unwrap();
+            assert!(all_methods.filter(&Method::IOCTL, Path::new("/tmp/file")));
+        }
     }
 }

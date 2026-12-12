@@ -205,6 +205,16 @@ pub trait AsyncFileSystemImpl: Send + Sync {
     ) -> Result<()>;
 
     async fn bmap(&self, ino: u64, blocksize: u32, idx: u64, reply: ReplyBmap);
+
+    async fn ioctl(
+        &self,
+        ino: u64,
+        fh: u64,
+        flags: IoctlFlags,
+        cmd: u32,
+        in_data: Vec<u8>,
+        out_size: u32,
+    ) -> Result<Ioctl>;
 }
 
 pub struct AsyncFileSystem<T>(Arc<T>);
@@ -225,8 +235,14 @@ impl<T: AsyncFileSystemImpl + 'static> Filesystem for AsyncFileSystem<T> {
     fn init(
         &mut self,
         _req: &fuser::Request,
-        _config: &mut fuser::KernelConfig,
+        config: &mut fuser::KernelConfig,
     ) -> std::io::Result<()> {
+        if config
+            .capabilities()
+            .contains(InitFlags::FUSE_HAS_IOCTL_DIR)
+        {
+            let _ = config.add_capabilities(InitFlags::FUSE_HAS_IOCTL_DIR);
+        }
         self.0
             .init()
             .map_err(|err| std::io::Error::from_raw_os_error(fuse_errno(err).code()))
@@ -737,16 +753,24 @@ impl<T: AsyncFileSystemImpl + 'static> Filesystem for AsyncFileSystem<T> {
 
     fn ioctl(
         &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _flags: IoctlFlags,
-        _cmd: u32,
-        _in_data: &[u8],
-        _out_size: u32,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        flags: IoctlFlags,
+        cmd: u32,
+        in_data: &[u8],
+        out_size: u32,
         reply: ReplyIoctl,
     ) {
-        reply.error(Errno::ENOTTY);
+        let ino = ino.0;
+        let fh = fh.0;
+        let in_data = in_data.to_vec();
+        let async_impl = self.0.clone();
+        spawn_reply(req.unique().0, reply, async move {
+            async_impl
+                .ioctl(ino, fh, flags, cmd, in_data, out_size)
+                .await
+        });
     }
 }
 
