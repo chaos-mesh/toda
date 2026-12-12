@@ -25,7 +25,7 @@ use libc::{
 };
 use nix::dir;
 use nix::errno::Errno;
-use nix::fcntl::{open, readlink, renameat, AtFlags, OFlag, AT_FDCWD};
+use nix::fcntl::{open, readlink, renameat2, AtFlags, OFlag, RenameFlags, AT_FDCWD};
 use nix::sys::{stat, statfs};
 use nix::unistd::{
     close, fchown, fchownat, fsync, ftruncate, linkat, mkdir, symlinkat, truncate, unlink,
@@ -844,6 +844,34 @@ impl InodeMap {
                 }
                 node.paths = updated;
             }
+        }
+    }
+
+    /// Updates the cached paths after `RENAME_EXCHANGE`. Both names still
+    /// exist and no inode is replaced, so the two entries and everything below
+    /// them swap their paths. Each path is rewritten once, so the two
+    /// directions cannot overwrite each other.
+    fn exchange_paths<P1: AsRef<Path>, P2: AsRef<Path>>(&mut self, old_path: P1, new_path: P2) {
+        let old_path = old_path.as_ref();
+        let new_path = new_path.as_ref();
+        if old_path == new_path {
+            return;
+        }
+        for node in self.nodes.values_mut() {
+            let mut updated = Vec::with_capacity(node.paths.len());
+            for path in std::mem::take(&mut node.paths) {
+                let next = if let Ok(rel) = path.strip_prefix(old_path) {
+                    new_path.join(rel)
+                } else if let Ok(rel) = path.strip_prefix(new_path) {
+                    old_path.join(rel)
+                } else {
+                    path
+                };
+                if !updated.contains(&next) {
+                    updated.push(next);
+                }
+            }
+            node.paths = updated;
         }
     }
 }
@@ -1921,7 +1949,7 @@ impl AsyncFileSystemImpl for HookFs {
         name: OsString,
         newparent: u64,
         newname: OsString,
-        _flags: u32,
+        flags: u32,
     ) -> Result<()> {
         trace!("rename");
         inject_with_parent_and_name!(self, RENAME, parent, &name);
@@ -1943,6 +1971,28 @@ impl AsyncFileSystemImpl for HookFs {
             new_path.display()
         );
 
+        let flags = RenameFlags::from_bits_retain(flags);
+        if flags.contains(RenameFlags::RENAME_EXCHANGE) {
+            let new_path_clone = new_path.clone();
+            let old_path_clone = old_path.clone();
+            spawn_blocking(move || {
+                renameat2(AT_FDCWD, &old_path_clone, AT_FDCWD, &new_path_clone, flags)
+            })
+            .await??;
+
+            trace!(
+                "exchange ({} <-> {})",
+                old_path.display(),
+                new_path.display()
+            );
+            self.inode_map
+                .write()
+                .await
+                .exchange_paths(&old_path, &new_path);
+
+            return Ok(());
+        }
+
         let replaced = match async_stat(&new_path).await {
             Ok(raw_stat) => {
                 let last_link =
@@ -1958,8 +2008,10 @@ impl AsyncFileSystemImpl for HookFs {
 
         let new_path_clone = new_path.clone();
         let old_path_clone = old_path.clone();
-        spawn_blocking(move || renameat(AT_FDCWD, &old_path_clone, AT_FDCWD, &new_path_clone))
-            .await??;
+        spawn_blocking(move || {
+            renameat2(AT_FDCWD, &old_path_clone, AT_FDCWD, &new_path_clone, flags)
+        })
+        .await??;
 
         let (mut stat, meta) = self.inspect_entry_path(&new_path).await?;
         let overridden_ino = (stat.ino.0 != meta.backing_ino).then_some(stat.ino.0);
@@ -4861,6 +4913,46 @@ mod tests {
         fs.release(child.stat.ino.0, opened.fh, 0, None, false)
             .await
             .unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_exchange_directories_updates_cached_descendant_paths() {
+        let (directory, fs) = getattr_test_fs("rename-exchange-dir-descendants");
+        for (name, content) in [("left", b"A"), ("right", b"B")] {
+            std::fs::create_dir_all(directory.join(name).join("nested")).unwrap();
+            std::fs::write(directory.join(name).join("nested/marker"), content).unwrap();
+        }
+
+        let left = fs.lookup(1, "left".into()).await.unwrap();
+        let right = fs.lookup(1, "right".into()).await.unwrap();
+        let left_nested = fs.lookup(left.stat.ino.0, "nested".into()).await.unwrap();
+        let right_nested = fs.lookup(right.stat.ino.0, "nested".into()).await.unwrap();
+
+        fs.rename(1, "left".into(), 1, "right".into(), libc::RENAME_EXCHANGE)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(directory.join("right/nested/marker")).unwrap(),
+            b"A"
+        );
+        for (parent, nested, content) in
+            [(&left, &left_nested, b"A"), (&right, &right_nested, b"B")]
+        {
+            let again = fs.lookup(parent.stat.ino.0, "nested".into()).await.unwrap();
+            assert_eq!(again.stat.ino.0, nested.stat.ino.0);
+            let marker = fs.lookup(nested.stat.ino.0, "marker".into()).await.unwrap();
+            let opened = fs.open(marker.stat.ino.0, libc::O_RDONLY).await.unwrap();
+            let data = fs
+                .read(marker.stat.ino.0, opened.fh, 0, 16, 0, None)
+                .await
+                .unwrap();
+            assert_eq!(data.data, content);
+            fs.release(marker.stat.ino.0, opened.fh, 0, None, false)
+                .await
+                .unwrap();
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
