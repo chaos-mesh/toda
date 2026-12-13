@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
@@ -150,10 +151,14 @@ impl UnionReplacer {
                             }
                         };
                         let mut change = MappingChange::new(map, target);
-                        change.validate(process.pid, page_size(), vm_flags)?;
+                        change.validate(page_size(), vm_flags)?;
                         plan.mappings.push(change);
                     }
                 }
+            }
+            if !plan.mappings.is_empty() {
+                // Verify pagemap accessibility during prepare without retaining an open FD per process.
+                let _ = File::open(format!("/proc/{}/pagemap", process.pid))?;
             }
             let excluded: Vec<_> = plan
                 .mappings
@@ -252,8 +257,16 @@ impl Replacer for UnionReplacer {
             if let Some(cwd) = &mut plan.cwd {
                 cwd.stage(&mut plan.process)?;
             }
-            for map in &mut plan.mappings {
-                map.stage(&mut plan.process, page_size())?;
+            if !plan.mappings.is_empty() {
+                let pagemap = if plan.mappings.iter().any(MappingChange::is_private) {
+                    Some(File::open(format!("/proc/{}/pagemap", plan.process.pid))?)
+                } else {
+                    None
+                };
+                let page = page_size();
+                for map in &mut plan.mappings {
+                    map.stage(&mut plan.process, page, pagemap.as_ref())?;
+                }
             }
         }
         for plan in &mut self.processes {

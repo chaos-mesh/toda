@@ -72,7 +72,13 @@ enum WaitEvent {
 }
 
 fn wait_event(pid: i32) -> Result<WaitEvent> {
+    const FAST_YIELDS: u32 = 64;
+    const INITIAL_SLEEP_US: u64 = 50;
+    const MAX_SLEEP_US: u64 = 1000;
+
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut polls = 0u32;
+    let mut sleep_us = INITIAL_SLEEP_US;
     loop {
         let mut status = 0;
         let result = unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
@@ -98,7 +104,13 @@ fn wait_event(pid: i32) -> Result<WaitEvent> {
             Instant::now() < deadline,
             "timed out waiting for stopped thread {pid}"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        polls = polls.saturating_add(1);
+        if polls <= FAST_YIELDS {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_micros(sleep_us));
+            sleep_us = (sleep_us * 2).min(MAX_SLEEP_US);
+        }
     }
 }
 
@@ -223,7 +235,6 @@ pub struct TracedProcess {
     runner: Option<Runner>,
     releasing: bool,
     scratch: Vec<(u64, u64)>,
-    temporary_fds: Vec<u64>,
     _main_thread: PhantomData<Rc<()>>,
 }
 
@@ -235,7 +246,6 @@ impl TracedProcess {
             runner: None,
             releasing: false,
             scratch: Vec::new(),
-            temporary_fds: Vec::new(),
             _main_thread: PhantomData,
         }
     }
@@ -434,17 +444,16 @@ impl TracedProcess {
                 pc + arch::SYSCALL.len() as u64
             };
             self.advance()?;
-            let number = self.syscall_stop(SYSCALL_INFO_OP_ENTRY, expected)?;
-            let registers = arch::get(self.pid)?;
+            let (number, registers) = self.syscall_stop(SYSCALL_INFO_OP_ENTRY, expected)?;
             self.runner.as_mut().unwrap().resume = Resume::Entry {
                 registers: Box::new(registers),
                 number,
             };
             arch::substitute(self.pid, registers, libc::SYS_getpid as u64)?;
             self.advance()?;
-            self.syscall_stop(SYSCALL_INFO_OP_EXIT, expected)?;
+            let (_, exit_regs) = self.syscall_stop(SYSCALL_INFO_OP_EXIT, expected)?;
             ensure!(
-                arch::result(&arch::get(self.pid)?) == i64::from(self.pid),
+                arch::result(&exit_regs) == i64::from(self.pid),
                 "bootstrap getpid returned wrong process"
             );
         }
@@ -489,7 +498,7 @@ impl TracedProcess {
         Ok(())
     }
 
-    fn syscall_stop(&mut self, op: u8, pc: u64) -> Result<u64> {
+    fn syscall_stop(&mut self, op: u8, pc: u64) -> Result<(u64, arch::Registers)> {
         let result = self.inspect_syscall_stop(op, pc);
         if result.is_err() {
             if let Some(runner) = &mut self.runner {
@@ -499,7 +508,7 @@ impl TracedProcess {
         result
     }
 
-    fn inspect_syscall_stop(&self, op: u8, pc: u64) -> Result<u64> {
+    fn inspect_syscall_stop(&self, op: u8, pc: u64) -> Result<(u64, arch::Registers)> {
         let mut bytes = [0u8; SYSCALL_INFO_SIZE];
         let len = request(
             libc::PTRACE_GET_SYSCALL_INFO,
@@ -521,12 +530,12 @@ impl TracedProcess {
             u32::from_ne_bytes(bytes[4..8].try_into().unwrap()) == arch::AUDIT_ARCH,
             "unexpected syscall ABI"
         );
+        let regs = arch::get(self.pid)?;
         ensure!(
-            u64::from_ne_bytes(bytes[8..16].try_into().unwrap()) == pc
-                && arch::pc(&arch::get(self.pid)?) == pc,
+            u64::from_ne_bytes(bytes[8..16].try_into().unwrap()) == pc && arch::pc(&regs) == pc,
             "unexpected syscall program counter"
         );
-        Ok(u64::from_ne_bytes(bytes[24..32].try_into().unwrap()))
+        Ok((u64::from_ne_bytes(bytes[24..32].try_into().unwrap()), regs))
     }
 
     fn syscall(&mut self, number: libc::c_long, args: [u64; 6]) -> Result<u64> {
@@ -548,13 +557,15 @@ impl TracedProcess {
         self.advance()?;
         ensure!(
             self.syscall_stop(SYSCALL_INFO_OP_ENTRY, site + arch::SYSCALL.len() as u64)?
+                .0
                 == number as u64,
             "unexpected remote syscall number"
         );
         self.advance()?;
-        self.syscall_stop(SYSCALL_INFO_OP_EXIT, site + arch::SYSCALL.len() as u64)?;
+        let (_, exit_regs) =
+            self.syscall_stop(SYSCALL_INFO_OP_EXIT, site + arch::SYSCALL.len() as u64)?;
         self.runner.as_mut().unwrap().ready = true;
-        let result = arch::result(&arch::get(self.pid)?);
+        let result = arch::result(&exit_regs);
         if (-4095..0).contains(&result) {
             return Err(std::io::Error::from_raw_os_error(-result as i32))
                 .with_context(|| format!("remote syscall {number} in process {}", self.pid));
@@ -567,16 +578,11 @@ impl TracedProcess {
             self.threads.clear();
             self.runner = None;
             self.scratch.clear();
-            self.temporary_fds.clear();
             return Ok(());
         }
         while let Some(&(address, length)) = self.scratch.last() {
             self.unmap(address, length)?;
             self.scratch.pop();
-        }
-        while let Some(&fd) = self.temporary_fds.last() {
-            self.close(fd)?;
-            self.temporary_fds.pop();
         }
         if let Some(runner) = &self.runner {
             if runner.restoration == Restoration::Pending {
@@ -603,7 +609,7 @@ impl TracedProcess {
                         self.runner.as_mut().unwrap().ready = false;
                         self.advance()?;
                         ensure!(
-                            self.syscall_stop(SYSCALL_INFO_OP_ENTRY, pc)? == number,
+                            self.syscall_stop(SYSCALL_INFO_OP_ENTRY, pc)?.0 == number,
                             "restored syscall number differs"
                         );
                     }
@@ -723,31 +729,34 @@ impl TracedProcess {
         Ok(())
     }
 
-    pub(crate) fn open(&mut self, path: &Path, flags: i32) -> Result<u64> {
-        let path = CString::new(path.as_os_str().as_bytes())?;
-        let bytes = path.as_bytes_with_nul();
+    fn ensure_scratch(&mut self, needed: u64) -> Result<u64> {
+        if let Some(&(address, capacity)) = self.scratch.last() {
+            if capacity >= needed {
+                return Ok(address);
+            }
+        }
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }.max(4096);
+        let size = needed.max(page);
         let address = self.map(
-            bytes.len() as u64,
+            size,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
             u64::MAX,
             0,
         )?;
-        self.scratch.push((address, bytes.len() as u64));
+        self.scratch.push((address, size));
+        Ok(address)
+    }
+
+    pub(crate) fn open(&mut self, path: &Path, flags: i32) -> Result<u64> {
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        let bytes = path.as_bytes_with_nul();
+        let address = self.ensure_scratch(bytes.len() as u64)?;
         self.write_mem(address, bytes)?;
-        let result = self.syscall(
+        self.syscall(
             libc::SYS_openat,
             [libc::AT_FDCWD as u64, address, flags as u64, 0, 0, 0],
-        );
-        if let Ok(fd) = result {
-            self.temporary_fds.push(fd);
-        }
-        self.unmap(address, bytes.len() as u64)?;
-        self.scratch.pop();
-        if result.is_ok() {
-            self.temporary_fds.pop();
-        }
-        result
+        )
     }
 
     pub(crate) fn close(&mut self, fd: u64) -> Result<()> {

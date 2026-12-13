@@ -423,3 +423,209 @@ fn mapping_rollback_restores_original_mapping() -> Result<()> {
     ensure!(status.success(), "helper failed with {status}");
     Ok(())
 }
+
+fn env_count(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn run_many_refs_helper(dir_a: &Path, dir_b: &Path) -> Result<()> {
+    let page = page_size();
+    let num_fds = env_count("TODA_BENCH_FDS", 128);
+    let num_mmaps = env_count("TODA_BENCH_MMAPS", 256);
+
+    let mut open_files = Vec::with_capacity(num_fds);
+    for i in 0..num_fds {
+        let f = OpenOptions::new()
+            .read(true)
+            .open(dir_a.join(format!("fd-{i}.txt")))?;
+        open_files.push(f);
+    }
+
+    let mut maps: Vec<(*mut libc::c_void, bool)> = Vec::with_capacity(num_mmaps);
+    for i in 0..num_mmaps {
+        let shared = i % 4 == 0;
+        let cow_ro = !shared && i == 1;
+        let path = dir_a.join(format!("map-{i}.bin"));
+        let file = OpenOptions::new().read(true).write(shared).open(&path)?;
+        let (prot, flags) = if shared {
+            (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED)
+        } else if cow_ro {
+            (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE)
+        } else {
+            (libc::PROT_READ, libc::MAP_PRIVATE)
+        };
+        let addr = unsafe { libc::mmap(ptr::null_mut(), page, prot, flags, file.as_raw_fd(), 0) };
+        ensure!(addr != libc::MAP_FAILED, "mmap {i} failed");
+        if cow_ro {
+            unsafe {
+                *addr.cast::<u8>() = b'C';
+                ensure!(
+                    libc::mprotect(addr, page, libc::PROT_READ) == 0,
+                    "mprotect(PROT_READ) failed"
+                );
+            }
+        }
+        drop(file);
+        maps.push((addr, cow_ro));
+    }
+
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "__TODA_READY__")?;
+    stdout.flush()?;
+
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    ensure!(line.trim() == "CHECK", "unexpected command: {line:?}");
+
+    for (i, file) in open_files.iter().enumerate() {
+        let mut buf = [0u8; 6];
+        file.read_exact_at(&mut buf, 0)?;
+        ensure!(
+            &buf == b"from-b",
+            "fd {i} was not replaced: {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+    }
+
+    let self_maps = fs::read_to_string("/proc/self/maps")?;
+    let expected_cow_path = dir_b.join("map-1.bin");
+    let expected_cow_path_str = expected_cow_path.to_string_lossy();
+
+    for (i, &(addr, cow_ro)) in maps.iter().enumerate() {
+        let byte = unsafe { *addr.cast::<u8>() };
+        let expected = if cow_ro { b'C' } else { b'B' };
+        ensure!(
+            byte == expected,
+            "mapping {i} unexpected byte: expected {:?}, got {:?}",
+            expected as char,
+            byte as char
+        );
+        if cow_ro {
+            let addr_val = addr as usize;
+            let matched = self_maps.lines().find(|entry| {
+                let Some(range) = entry.split_whitespace().next() else {
+                    return false;
+                };
+                let Some((start, end)) = range.split_once('-') else {
+                    return false;
+                };
+                let (Ok(s), Ok(e)) = (
+                    usize::from_str_radix(start, 16),
+                    usize::from_str_radix(end, 16),
+                ) else {
+                    return false;
+                };
+                addr_val >= s && addr_val < e
+            });
+            let entry = matched.context("dirty COW mapping not found in /proc/self/maps")?;
+            let perms = entry.split_whitespace().nth(1).unwrap_or("");
+            ensure!(
+                perms == "r--p",
+                "dirty COW mapping permissions were not restored to r--p: {entry}"
+            );
+            ensure!(
+                entry.ends_with(expected_cow_path_str.as_ref()),
+                "dirty COW mapping backing file was not replaced with {expected_cow_path_str}: {entry}"
+            );
+        }
+    }
+
+    for &(addr, _) in &maps {
+        unsafe {
+            libc::munmap(addr, page);
+        }
+    }
+    writeln!(stdout, "__TODA_OK__")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+#[test]
+fn many_fds_and_mappings_replace_correctly() -> Result<()> {
+    if std::env::var(HELPER_MODE_ENV).as_deref() == Ok("many_refs") {
+        let dir_a = PathBuf::from(std::env::var_os(HELPER_DIR_A_ENV).unwrap());
+        let dir_b = PathBuf::from(std::env::var_os(HELPER_DIR_B_ENV).unwrap());
+        return run_many_refs_helper(&dir_a, &dir_b);
+    }
+
+    let page = page_size();
+    let num_fds = env_count("TODA_BENCH_FDS", 128);
+    let num_mmaps = env_count("TODA_BENCH_MMAPS", 256);
+
+    let root = TempDir(unique_test_root("many-refs"));
+    let dir_a = root.0.join("a");
+    let dir_b = root.0.join("b");
+    fs::create_dir_all(&dir_a)?;
+    fs::create_dir_all(&dir_b)?;
+    for i in 0..num_fds {
+        fs::write(dir_a.join(format!("fd-{i}.txt")), b"from-a")?;
+        fs::write(dir_b.join(format!("fd-{i}.txt")), b"from-b")?;
+    }
+    let page_a = vec![b'A'; page];
+    let page_b = vec![b'B'; page];
+    for i in 0..num_mmaps {
+        fs::write(dir_a.join(format!("map-{i}.bin")), &page_a)?;
+        fs::write(dir_b.join(format!("map-{i}.bin")), &page_b)?;
+    }
+
+    let mut child = spawn_helper(
+        "many_fds_and_mappings_replace_correctly",
+        "many_refs",
+        &dir_a,
+        &dir_b,
+    )?;
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    read_marker_line(&mut reader, "__TODA_READY__")?;
+
+    let fd_count_before = fs::read_dir(format!("/proc/{}/fd", child.id()))?.count();
+    let mut fd_count_pre_commit = 0usize;
+
+    let started = std::time::Instant::now();
+    let mut replacer = UnionReplacer::default();
+    let result = (|| -> Result<()> {
+        replacer.prepare(&dir_a, &dir_b)?;
+        replacer.run()?;
+        fd_count_pre_commit = fs::read_dir(format!("/proc/{}/fd", child.id()))?.count();
+        replacer.commit()?;
+        replacer.release()?;
+        Ok(())
+    })();
+    let elapsed = started.elapsed();
+    if let Err(err) = result {
+        let _ = replacer.rollback();
+        let _ = replacer.release();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+    eprintln!(
+        "replaced {num_fds} fds + {num_mmaps} mmaps in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+
+    // Before commit cleanup, only the per-FD backup and replacement descriptors (2 * num_fds)
+    // should be open; mapping FDs must have been closed immediately after staging each mapping.
+    let expected_pre_commit = fd_count_before + 2 * num_fds;
+    ensure!(
+        fd_count_pre_commit <= expected_pre_commit,
+        "mapping FDs were retained until commit: before={fd_count_before}, pre_commit={fd_count_pre_commit}, expected<={expected_pre_commit}"
+    );
+
+    let fd_count_after = fs::read_dir(format!("/proc/{}/fd", child.id()))?.count();
+    ensure!(
+        fd_count_after == fd_count_before,
+        "temporary fds leaked: before={fd_count_before}, after={fd_count_after}"
+    );
+
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "CHECK")?;
+    stdin.flush()?;
+
+    read_marker_line(&mut reader, "__TODA_OK__")?;
+    let status = child.wait()?;
+    ensure!(status.success(), "helper failed with {status}");
+    Ok(())
+}
