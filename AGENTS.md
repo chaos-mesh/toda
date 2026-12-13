@@ -39,3 +39,9 @@ Use [the build guide](README.md#build) for prerequisites and [the Rust workflow]
 - **Documentation only.** Check affected paths, commands, and JSON examples against the source. Run `git diff --check` without installing a toolchain, changing host mount settings, or running a build.
 
 If a prerequisite is unavailable, finish the checks you can run and report the checks you skipped and why. State the changes, actual verification, and release status separately when applicable. A build or a configured CI job establishes no runtime coverage.
+
+## Release Toda
+
+1. Record notable changes under [Unreleased](CHANGELOG.md#unreleased) with PR links. In the release PR against `master`, bump `toda` in `Cargo.toml` and `Cargo.lock`, move those entries into a dated version section, and update the comparison links.
+2. Merge after checks pass. Push an annotated `vX.Y.Z` tag on the merged commit and wait for [Create Release](.github/workflows/release.yml).
+3. The workflow publishes the matching `## [X.Y.Z]` section from [CHANGELOG.md](CHANGELOG.md). Verify the published notes match that section and check both Linux archives (amd64 and arm64) before reporting success.

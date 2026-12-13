@@ -35,7 +35,21 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
     steps:
+      - uses: actions/checkout@v7
+      - name: Extract release notes
+        run: |
+          awk -v version="[${RELEASE_TAG#v}]" '
+            /^## / { selected = ($2 == version); next }
+            /^\[Unreleased\]:/ { exit }
+            selected { print }
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::Missing or empty CHANGELOG.md section for $RELEASE_TAG"
+            exit 1
+          fi
       - uses: actions/download-artifact@v8
         with:
           pattern: toda-linux-*
@@ -44,5 +58,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" toda-linux-amd64.tar.gz toda-linux-arm64.tar.gz --verify-tag --title "$RELEASE_TAG" --notes ""
+        run: |
+          gh release create "$RELEASE_TAG" toda-linux-amd64.tar.gz toda-linux-arm64.tar.gz \
+            --verify-tag --title "$RELEASE_TAG" --notes-file release-notes.md
