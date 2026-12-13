@@ -629,6 +629,73 @@ fn rename_overwrite(test_path: PathBuf, dest_exist: bool) {
 }
 
 #[test]
+fn rename_exchange() {
+    let (test_path, _session) = init("rename_exchange");
+    let src = test_path.join("src");
+    let dest = test_path.join("dest");
+    write(&src, "src").unwrap();
+    write(&dest, "dest").unwrap();
+    let src_ino = stat::stat(&src).unwrap().st_ino;
+    let dest_ino = stat::stat(&dest).unwrap().st_ino;
+
+    fcntl::renameat2(
+        fcntl::AT_FDCWD,
+        &src,
+        fcntl::AT_FDCWD,
+        &dest,
+        fcntl::RenameFlags::RENAME_EXCHANGE,
+    )
+    .unwrap();
+
+    assert_eq!(read_to_string(&src).unwrap(), "dest");
+    assert_eq!(read_to_string(&dest).unwrap(), "src");
+    assert_eq!(stat::stat(&src).unwrap().st_ino, dest_ino);
+    assert_eq!(stat::stat(&dest).unwrap().st_ino, src_ino);
+}
+
+#[test]
+fn rename_exchange_directories_with_open_subdirectory() {
+    let (test_path, _session) = init("rename_exchange_directories");
+    let left = test_path.join("left");
+    let right = test_path.join("right");
+    std::fs::create_dir_all(left.join("nested")).unwrap();
+    std::fs::create_dir_all(right.join("nested")).unwrap();
+    write(left.join("nested/marker"), "A").unwrap();
+    write(right.join("nested/marker"), "B").unwrap();
+
+    let dirfd = fcntl::open(
+        &left.join("nested"),
+        fcntl::OFlag::O_RDONLY | fcntl::OFlag::O_DIRECTORY,
+        stat::Mode::empty(),
+    )
+    .unwrap();
+
+    fcntl::renameat2(
+        fcntl::AT_FDCWD,
+        &left,
+        fcntl::AT_FDCWD,
+        &right,
+        fcntl::RenameFlags::RENAME_EXCHANGE,
+    )
+    .unwrap();
+
+    // The open directory moved to `right/nested` with its content.
+    let marker = fcntl::openat(
+        &dirfd,
+        "marker",
+        fcntl::OFlag::O_RDONLY,
+        stat::Mode::empty(),
+    )
+    .unwrap();
+    let mut content = String::new();
+    File::from(marker).read_to_string(&mut content).unwrap();
+    assert_eq!(content, "A");
+
+    assert_eq!(read_to_string(left.join("nested/marker")).unwrap(), "B");
+    assert_eq!(read_to_string(right.join("nested/marker")).unwrap(), "A");
+}
+
+#[test]
 fn read_unlink() {
     let (test_path, _session) = init("rename_overwrite_dest_no_exist");
     let path = test_path.join("file");
