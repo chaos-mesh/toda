@@ -857,13 +857,23 @@ impl InodeMap {
         if old_path == new_path {
             return;
         }
+        // `Path::join("")` appends a trailing separator, which turns a file
+        // path into one that fails with `ENOTDIR`. Map the entry itself to
+        // the other name without joining.
+        let swap = |base: &Path, rel: &Path| {
+            if rel.as_os_str().is_empty() {
+                base.to_path_buf()
+            } else {
+                base.join(rel)
+            }
+        };
         for node in self.nodes.values_mut() {
             let mut updated = Vec::with_capacity(node.paths.len());
             for path in std::mem::take(&mut node.paths) {
                 let next = if let Ok(rel) = path.strip_prefix(old_path) {
-                    new_path.join(rel)
+                    swap(new_path, rel)
                 } else if let Ok(rel) = path.strip_prefix(new_path) {
-                    old_path.join(rel)
+                    swap(old_path, rel)
                 } else {
                     path
                 };
@@ -4950,6 +4960,39 @@ mod tests {
                 .unwrap();
             assert_eq!(data.data, content);
             fs.release(marker.stat.ino.0, opened.fh, 0, None, false)
+                .await
+                .unwrap();
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_exchange_files_keeps_cached_inodes_openable() {
+        let (directory, fs) = getattr_test_fs("rename-exchange-files");
+        std::fs::write(directory.join("src"), b"src").unwrap();
+        std::fs::write(directory.join("dest"), b"dest").unwrap();
+
+        let src = fs.lookup(1, "src".into()).await.unwrap();
+        let dest = fs.lookup(1, "dest".into()).await.unwrap();
+
+        fs.rename(1, "src".into(), 1, "dest".into(), libc::RENAME_EXCHANGE)
+            .await
+            .unwrap();
+
+        // Each cached inode keeps its own content under the other name.
+        for (name, entry, content) in [
+            ("dest", &src, b"src".as_slice()),
+            ("src", &dest, b"dest".as_slice()),
+        ] {
+            let again = fs.lookup(1, name.into()).await.unwrap();
+            assert_eq!(again.stat.ino.0, entry.stat.ino.0);
+            let opened = fs.open(entry.stat.ino.0, libc::O_RDONLY).await.unwrap();
+            let data = fs
+                .read(entry.stat.ino.0, opened.fh, 0, 16, 0, None)
+                .await
+                .unwrap();
+            assert_eq!(data.data, content);
+            fs.release(entry.stat.ino.0, opened.fh, 0, None, false)
                 .await
                 .unwrap();
         }
