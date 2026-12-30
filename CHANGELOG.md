@@ -4,6 +4,10 @@ Notable changes since Toda 0.3.0 follow [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Fixed
+
+- Raised the soft `RLIMIT_NOFILE` limit to the hard limit at startup, preventing `EMFILE` when targets have more than about 1,000 open files. [#72](https://github.com/chaos-mesh/toda/pull/72)
+
 ## [0.5.1] - 2026-12-13
 
 ### Changed
