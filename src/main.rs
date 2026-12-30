@@ -32,7 +32,7 @@ use toda::mount_injector::{MountInjectionGuard, MountInjector};
 use toda::replacer::{Replacer, UnionReplacer};
 use toda::utils::encode_path;
 use tokio::runtime::Runtime;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 const RECOVERY_MAX_ATTEMPTS: usize = 3;
@@ -364,6 +364,36 @@ fn wait_for_signal(chan: &impl AsFd) -> Result<()> {
     Ok(())
 }
 
+fn nofile_limit_to_raise(limits: &libc::rlimit) -> Option<libc::rlimit> {
+    if limits.rlim_cur < limits.rlim_max {
+        Some(libc::rlimit {
+            rlim_cur: limits.rlim_max,
+            rlim_max: limits.rlim_max,
+        })
+    } else {
+        None
+    }
+}
+
+fn raise_nofile_limit() -> io::Result<()> {
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limits` is a valid pointer for `getrlimit` to write the current limit into.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let Some(target) = nofile_limit_to_raise(&limits) else {
+        return Ok(());
+    };
+    // SAFETY: `target` is valid and only raises the soft limit up to the existing hard limit.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &target) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let (reader, writer) = pipe()?;
     unsafe {
@@ -383,6 +413,9 @@ fn main() -> Result<()> {
         .with_env_filter(env_filter)
         .init();
     info!("start with option: {:?}", option);
+    if let Err(error) = raise_nofile_limit() {
+        warn!(%error, "failed to raise RLIMIT_NOFILE to hard limit");
+    }
     let mut injection = Injection::new(option);
     let setup = injection.start();
     if let Err(error) = &setup {
@@ -663,5 +696,27 @@ mod tests {
         injection.recover().unwrap();
         assert_eq!(injection.phase, Phase::Done);
         assert!(!injection.backend.has_retained_resources());
+    }
+
+    #[test]
+    fn nofile_limit_raises_soft_limit_to_hard_limit() {
+        let limits = libc::rlimit {
+            rlim_cur: 1024,
+            rlim_max: 524_288,
+        };
+
+        let target = nofile_limit_to_raise(&limits).expect("soft limit should be raised");
+        assert_eq!(target.rlim_cur, 524_288);
+        assert_eq!(target.rlim_max, 524_288);
+    }
+
+    #[test]
+    fn nofile_limit_does_not_lower_an_already_equal_limit() {
+        let limits = libc::rlimit {
+            rlim_cur: 524_288,
+            rlim_max: 524_288,
+        };
+
+        assert!(nofile_limit_to_raise(&limits).is_none());
     }
 }
