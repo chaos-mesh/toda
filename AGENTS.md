@@ -40,8 +40,14 @@ Use [the build guide](README.md#build) for prerequisites and [the Rust workflow]
 
 If a prerequisite is unavailable, finish the checks you can run and report the checks you skipped and why. State the changes, actual verification, and release status separately when applicable. A build or a configured CI job establishes no runtime coverage.
 
+## Commits, pull requests, and changelog
+
+- Summarize the main change in a short commit subject. Omit the body unless the reason needs explanation.
+- In PR descriptions, briefly explain the problem and what changed. Include only essential technical details and any required validation summary. Leave debugging history, local test details, commands, and logs out of the PR.
+- Keep changelog entries short. Focus on user-visible changes and essential compatibility or upgrade notes. For changes merged via PRs, end each entry with Markdown links to all relevant PRs.
+
 ## Release Toda
 
-1. Record notable changes under [Unreleased](CHANGELOG.md#unreleased) with PR links. In the release PR against `master`, bump `toda` in `Cargo.toml` and `Cargo.lock`, move those entries into a dated version section, and update the comparison links.
+1. Record notable changes under [Unreleased](CHANGELOG.md#unreleased). In the release PR against `master`, bump `toda` in `Cargo.toml` and `Cargo.lock`, move those entries into a dated version section, and update the comparison links.
 2. Merge after checks pass. Push an annotated `vX.Y.Z` tag on the merged commit and wait for [Create Release](.github/workflows/release.yml).
 3. The workflow publishes the matching `## [X.Y.Z]` section from [CHANGELOG.md](CHANGELOG.md). Verify the published notes match that section and check both Linux archives (amd64 and arm64) before reporting success.
